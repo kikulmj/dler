@@ -1,0 +1,25 @@
+# Maintainer: kiku
+pkgname=dler
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="yt-dlp TUI for Omarchy"
+arch=('x86_64')
+url="https://github.com/kiku/dler"
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'qt6-quickcontrols2' 'qt6-multimedia' 'yt-dlp' 'mpv')
+makedepends=('qt6-base' 'qt6-declarative' 'qt6-quickcontrols2')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    qmake6 dler.pro
+    make
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm755 build/dler "$pkgdir/usr/bin/dler"
+    install -Dm644 pkgbuild/dler.desktop "$pkgdir/usr/share/applications/dler.desktop"
+    install -Dm644 pkgbuild/dler.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dler.svg"
+}

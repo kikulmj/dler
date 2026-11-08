@@ -1,0 +1,9 @@
+<RCC>
+    <qresource prefix="/">
+        <file>Main.qml</file>
+        <file>components/UrlInput.qml</file>
+        <file>components/VideoInfo.qml</file>
+        <file>components/DownloadQueue.qml</file>
+        <file>components/CookiePicker.qml</file>
+    </qresource>
+</RCC>

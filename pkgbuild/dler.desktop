@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=dler
+Name[zh_CN]=dler 下载器
+Comment=Download videos with yt-dlp
+Comment[zh_CN]=使用 yt-dlp 下载视频
+Exec=dler %u
+Icon=dler
+Terminal=false
+Categories=AudioVideo;Video;Network;
+Keywords=video;download;youtube;yt-dlp;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;
