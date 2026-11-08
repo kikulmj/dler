@@ -1,11 +1,10 @@
 build/
-*.o
-*.moc
-moc_*
-qrc_*
-ui_*
-.qmake.stash
-Makefile
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+*.egg-info/
 pkgbuild/*.pkg.tar*
+pkgbuild/*.tar.gz
 pkgbuild/src/
 pkgbuild/pkg/

@@ -2,11 +2,11 @@
 Type=Application
 Name=dler
 Name[zh_CN]=dler 下载器
-Comment=Download videos with yt-dlp
-Comment[zh_CN]=使用 yt-dlp 下载视频
+Comment=Terminal downloader and player powered by yt-dlp
+Comment[zh_CN]=使用 yt-dlp 的终端下载与播放工具
 Exec=dler %u
 Icon=dler
-Terminal=false
-Categories=AudioVideo;Video;Network;
+Terminal=true
+Categories=AudioVideo;Video;Network;ConsoleOnly;
 Keywords=video;download;youtube;yt-dlp;
 MimeType=x-scheme-handler/http;x-scheme-handler/https;

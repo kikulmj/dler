@@ -1,25 +1,21 @@
 # Maintainer: kiku
 pkgname=dler
-pkgver=0.1.0
+pkgver=0.6.2
 pkgrel=1
-pkgdesc="yt-dlp TUI for Omarchy"
-arch=('x86_64')
-url="https://github.com/kiku/dler"
+pkgdesc="yt-dlp terminal UI and CLI for Omarchy"
+arch=('any')
+url="https://github.com/kikulmj/dler"
 license=('MIT')
-depends=('qt6-base' 'qt6-declarative' 'qt6-quickcontrols2' 'qt6-multimedia' 'yt-dlp' 'mpv')
-makedepends=('qt6-base' 'qt6-declarative' 'qt6-quickcontrols2')
+depends=('python' 'yt-dlp' 'mpv' 'ffmpeg')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
 
-build() {
-    cd "$srcdir/$pkgname-$pkgver"
-    qmake6 dler.pro
-    make
-}
-
 package() {
     cd "$srcdir/$pkgname-$pkgver"
-    install -Dm755 build/dler "$pkgdir/usr/bin/dler"
+    install -d "$pkgdir/usr/lib/dler/dler"
+    install -m644 dler/*.py "$pkgdir/usr/lib/dler/dler/"
+    install -Dm755 packaging/dler-launch "$pkgdir/usr/bin/dler"
     install -Dm644 pkgbuild/dler.desktop "$pkgdir/usr/share/applications/dler.desktop"
     install -Dm644 pkgbuild/dler.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dler.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

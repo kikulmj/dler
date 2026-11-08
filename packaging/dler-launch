@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    prefix = Path(__file__).resolve().parent.parent
+    for root in (prefix / "lib" / "dler", Path("/usr/lib/dler")):
+        if (root / "dler").is_dir():
+            sys.path.insert(0, str(root))
+            break
+
+    from dler.cli import main as cli_main
+
+    return cli_main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

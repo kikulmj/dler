@@ -1,0 +1,1090 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from difflib import get_close_matches
+from pathlib import Path
+from typing import Any, Callable, Sequence
+from urllib.parse import unquote, urlparse, urlsplit
+
+
+class DlerError(Exception):
+    """An expected error that should be shown without a traceback."""
+
+    def __init__(self, message: str, code: str = "dler_error") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class MediaInfo:
+    id: str
+    title: str
+    url: str
+    uploader: str
+    duration: str
+    thumbnail: str
+    extractor: str
+    format_count: int
+
+    @classmethod
+    def from_ytdlp(cls, payload: dict[str, Any]) -> MediaInfo:
+        duration = str(payload.get("duration_string") or "").strip()
+        if not duration:
+            seconds = payload.get("duration")
+            if isinstance(seconds, (int, float)):
+                duration = format_seconds(seconds)
+
+        formats = payload.get("formats")
+        return cls(
+            id=str(payload.get("id") or ""),
+            title=str(payload.get("title") or "Untitled"),
+            url=str(payload.get("webpage_url") or payload.get("original_url") or ""),
+            uploader=str(
+                payload.get("uploader")
+                or payload.get("channel")
+                or payload.get("extractor_key")
+                or ""
+            ),
+            duration=duration,
+            thumbnail=str(payload.get("thumbnail") or ""),
+            extractor=str(payload.get("extractor_key") or payload.get("extractor") or ""),
+            format_count=len(formats) if isinstance(formats, list) else 0,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "url": self.url,
+            "uploader": self.uploader,
+            "duration": self.duration,
+            "thumbnail": self.thumbnail,
+            "extractor": self.extractor,
+            "format_count": self.format_count,
+        }
+
+
+@dataclass
+class DownloadTask:
+    id: str
+    url: str
+    title: str
+    kind: str
+    status: str = "pending"
+    progress: float = 0.0
+    speed: str = ""
+    eta: str = ""
+    error: str = ""
+    started_at: float | None = None
+    finished_at: float | None = None
+    process: subprocess.Popen[str] | None = field(default=None, repr=False)
+    output_tail: deque[str] = field(default_factory=lambda: deque(maxlen=20), repr=False)
+    cancel_requested: bool = field(default=False, repr=False)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "url": self.url,
+            "title": self.title,
+            "kind": self.kind,
+            "status": self.status,
+            "progress": self.progress,
+            "speed": self.speed,
+            "eta": self.eta,
+            "error": self.error,
+        }
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_PROGRESS_RE = re.compile(r"\[download\]\s+(?P<progress>[\d.]+)%")
+_SPEED_RE = re.compile(r"\bat\s+(?P<speed>[\w./]+)")
+_ETA_RE = re.compile(r"\bETA\s+(?P<eta>[\d:]+)")
+_AUDIO_EXTENSIONS = {
+    ".aac",
+    ".flac",
+    ".m4a",
+    ".mp3",
+    ".oga",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".wma",
+}
+
+
+def now() -> float:
+    return time.monotonic()
+
+
+def format_seconds(value: float) -> str:
+    total = max(0, int(value))
+    hours, remainder = divmod(total, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
+
+
+def progress_bar(progress: float, width: int) -> str:
+    width = max(1, width)
+    filled = round(max(0.0, min(100.0, progress)) * width / 100)
+    return "#" * filled + "-" * (width - filled)
+
+
+def parse_progress(line: str) -> tuple[float, str, str] | None:
+    clean_line = _ANSI_RE.sub("", line)
+    match = _PROGRESS_RE.search(clean_line)
+    if not match:
+        return None
+    try:
+        progress = float(match.group("progress"))
+    except ValueError:
+        return None
+    speed_match = _SPEED_RE.search(clean_line)
+    eta_match = _ETA_RE.search(clean_line)
+    return (
+        progress,
+        speed_match.group("speed") if speed_match else "",
+        eta_match.group("eta") if eta_match else "",
+    )
+
+
+def normalize_url(url: str) -> str:
+    value = url.strip()
+    if not value:
+        raise DlerError("Enter a video URL", "invalid_url")
+    return value
+
+
+def shorten_url(url: str, max_length: int = 72) -> str:
+    if len(url) <= max_length:
+        return url
+    decoded = unquote(url)
+    parsed = urlsplit(decoded)
+    filename = Path(parsed.path).name
+    host = parsed.netloc
+    if host and filename:
+        prefix = f"{host}/…/"
+        available = max(8, max_length - len(prefix))
+        if len(filename) > available:
+            filename = "…" + filename[-(available - 1) :]
+        return prefix + filename
+    if len(decoded) <= max_length:
+        return decoded
+    head = max(8, max_length // 2 - 1)
+    tail = max(8, max_length - head - 1)
+    return decoded[:head] + "…" + decoded[-tail:]
+
+
+def guess_download_kind(url: str) -> str:
+    path = unquote(urlparse(url).path).lower()
+    return "audio" if Path(path).suffix in _AUDIO_EXTENSIONS else "video"
+
+
+def read_url_file(path: str | Path) -> list[str]:
+    source = Path(path).expanduser()
+    if not source.is_file():
+        raise DlerError(f"URL list not found: {source}", "url_file_not_found")
+    try:
+        if source.stat().st_size > 2 * 1024 * 1024:
+            raise DlerError("URL list is larger than 2 MiB", "url_file_too_large")
+        content = source.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise DlerError("URL list must be UTF-8 text", "invalid_url_file") from error
+    except OSError as error:
+        raise DlerError(f"Could not read URL list: {error}", "url_file_error") from error
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for line_number, raw_line in enumerate(content.splitlines(), start=1):
+        value = raw_line.strip()
+        if not value or value.startswith("#"):
+            continue
+        parsed = urlparse(value)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise DlerError(
+                f"Invalid URL on line {line_number}: {value}",
+                "invalid_url",
+            )
+        if value not in seen:
+            seen.add(value)
+            urls.append(value)
+
+    if not urls:
+        raise DlerError("URL list is empty", "empty_url_file")
+    return urls
+
+
+def complete_path(value: str, *, directories_only: bool = False) -> str:
+    expanded = os.path.expanduser(value)
+    if not expanded:
+        return ""
+
+    candidate = Path(expanded)
+    if expanded.endswith(os.sep) or candidate.is_dir():
+        directory = candidate
+        prefix = ""
+    else:
+        directory = candidate.parent
+        prefix = candidate.name
+
+    try:
+        matches = sorted(
+            child
+            for child in directory.iterdir()
+            if child.name.startswith(prefix)
+            and (not directories_only or child.is_dir())
+        )
+    except OSError:
+        return value
+    if not matches:
+        return value
+    if len(matches) == 1:
+        match = matches[0]
+        result = str(match)
+        if match.is_dir() and not result.endswith(os.sep):
+            result += os.sep
+        return result
+
+    common = os.path.commonprefix([str(match) for match in matches])
+    return common or value
+
+
+def path_suggestions(
+    value: str,
+    *,
+    directories_only: bool = False,
+    limit: int = 10,
+) -> list[Path]:
+    expanded = os.path.expanduser(value)
+    if not expanded:
+        expanded = str(Path.cwd()) + os.sep
+    candidate = Path(expanded)
+    if expanded.endswith(os.sep) or candidate.is_dir():
+        directory = candidate
+        prefix = ""
+    else:
+        directory = candidate.parent
+        prefix = candidate.name
+    try:
+        children = [
+            child
+            for child in directory.iterdir()
+            if (not child.name.startswith(".") or prefix.startswith("."))
+            and (not directories_only or child.is_dir())
+        ]
+    except OSError:
+        return []
+
+    matches = [child for child in children if child.name.startswith(prefix)]
+    if not matches and prefix:
+        names = [child.name for child in children]
+        close_names = get_close_matches(prefix, names, n=limit, cutoff=0.45)
+        by_name = {child.name: child for child in children}
+        matches = [by_name[name] for name in close_names if name in by_name]
+
+    matches.sort(key=lambda child: (not child.is_dir(), child.name.lower()))
+    return matches[:limit]
+
+
+def find_binary(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def require_binary(name: str) -> str:
+    path = find_binary(name)
+    if not path:
+        raise DlerError(f"{name} is not installed", "missing_dependency")
+    return path
+
+
+def config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(base).expanduser() if base else Path.home() / ".config"
+    return root / "dler" / "config.json"
+
+
+def load_config() -> dict[str, Any]:
+    path = config_path()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def save_config(values: dict[str, Any]) -> None:
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    current = load_config()
+    current.update(values)
+    path.write_text(
+        json.dumps(current, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def atomic_write_text(path: Path, content: str, *, private: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        temporary_path.chmod(0o600 if private else 0o644)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _looks_like_json_cookie(content: str) -> bool:
+    return content.lstrip().startswith(("{", "["))
+
+
+def _json_cookie_items(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, dict):
+        candidates = payload.get("cookies")
+        if isinstance(candidates, list):
+            payload = candidates
+    if not isinstance(payload, list):
+        raise DlerError(
+            "Cookie JSON must be an array or contain a cookies array",
+            "invalid_cookie_json",
+        )
+    items = [item for item in payload if isinstance(item, dict)]
+    if not items:
+        raise DlerError("Cookie JSON contains no cookies", "invalid_cookie_json")
+    return items
+
+
+def _netscape_lines_from_json(payload: Any) -> list[str]:
+    items = _json_cookie_items(payload)
+    lines = [
+        "# Netscape HTTP Cookie File",
+        "# Converted from JSON by dler",
+    ]
+    for item in items:
+        domain = str(item.get("domain") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not domain or not name:
+            continue
+        domain_field = f"#HttpOnly_{domain}" if item.get("httpOnly") else domain
+        cookie_path = str(item.get("path") or "/").strip() or "/"
+        secure = "TRUE" if bool(item.get("secure")) else "FALSE"
+        host_only = bool(item.get("hostOnly", False))
+        include_subdomains = domain.startswith(".") or not host_only
+        expiration = item.get("expirationDate")
+        if item.get("session") or not isinstance(expiration, (int, float)):
+            expiry = 0
+        else:
+            expiry = max(0, int(expiration))
+        value = str(item.get("value") or "").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+        lines.append(
+            "\t".join(
+                [
+                    domain_field,
+                    "TRUE" if include_subdomains else "FALSE",
+                    cookie_path,
+                    secure,
+                    str(expiry),
+                    name,
+                    value,
+                ]
+            )
+        )
+    if len(lines) <= 2:
+        raise DlerError("Cookie JSON contains no usable cookies", "invalid_cookie_json")
+    return lines
+
+
+def _netscape_cookie_count(content: str) -> int:
+    count = 0
+    for line in content.splitlines():
+        stripped = line.lstrip()
+        if not stripped or (
+            stripped.startswith("#") and not stripped.startswith("#HttpOnly_")
+        ):
+            continue
+        fields = stripped.split("\t")
+        if len(fields) >= 7:
+            count += 1
+    return count
+
+
+def inspect_cookie_text(content: str, *, expect_json: bool = False) -> tuple[str, int]:
+    if expect_json or _looks_like_json_cookie(content):
+        try:
+            payload = json.loads(content)
+        except json.JSONDecodeError as error:
+            raise DlerError(f"Invalid cookie JSON: {error.msg}", "invalid_cookie_json") from error
+        count = len(_json_cookie_items(payload))
+        return "JSON", count
+
+    count = _netscape_cookie_count(content)
+    if count == 0:
+        raise DlerError(
+            "Cookie file is neither JSON nor a Netscape cookie file",
+            "invalid_cookie_file",
+        )
+    return "Netscape", count
+
+
+def prepare_cookie_file(path: str | Path) -> Path:
+    source = Path(path).expanduser().resolve()
+    try:
+        stat = source.stat()
+        content = source.read_text(encoding="utf-8-sig")
+    except OSError as error:
+        raise DlerError(f"Could not read cookie file: {error}", "cookie_not_found") from error
+
+    expect_json = source.suffix.lower() == ".json" or _looks_like_json_cookie(content)
+    if not expect_json:
+        inspect_cookie_text(content)
+        return source
+
+    try:
+        payload = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise DlerError(f"Invalid cookie JSON: {error.msg}", "invalid_cookie_json") from error
+    lines = _netscape_lines_from_json(payload)
+    digest = hashlib.sha256(
+        f"{source}\0{stat.st_mtime_ns}\0{stat.st_size}".encode()
+    ).hexdigest()[:20]
+    cache_root = Path(
+        os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")
+    ).expanduser() / "dler" / "cookies"
+    converted = cache_root / f"{digest}.txt"
+    if not converted.exists():
+        atomic_write_text(converted, "\n".join(lines) + "\n", private=True)
+    return converted
+
+
+def cookie_summary(path: str | Path) -> str:
+    source = Path(path).expanduser()
+    try:
+        content = source.read_text(encoding="utf-8-sig")
+    except OSError as error:
+        raise DlerError(f"Could not read cookie file: {error}", "cookie_not_found") from error
+    kind, count = inspect_cookie_text(
+        content,
+        expect_json=source.suffix.lower() == ".json",
+    )
+    prepare_cookie_file(source)
+    return f"{kind} · {count} cookies"
+
+
+def default_cookie_path() -> Path:
+    return config_path().parent / "cookies.txt"
+
+
+def resolve_cookie(
+    explicit: str | None = None, config: dict[str, Any] | None = None
+) -> str | None:
+    values = config if config is not None else load_config()
+    value = explicit if explicit is not None else os.environ.get("DLER_COOKIE")
+    if value is None:
+        value = values.get("cookie")
+    if not value:
+        return None
+
+    path = Path(str(value)).expanduser()
+    if not path.is_file():
+        raise DlerError(f"Cookie file not found: {path}", "cookie_not_found")
+    prepare_cookie_file(path)
+    return str(path.resolve())
+
+
+def default_download_dir() -> Path:
+    value = os.environ.get("DLER_DOWNLOAD_DIR")
+    return Path(value).expanduser() if value else Path.home() / "Downloads"
+
+
+def resolve_output_dir(
+    explicit: str | None = None, config: dict[str, Any] | None = None
+) -> Path:
+    values = config if config is not None else load_config()
+    value = explicit if explicit is not None else os.environ.get("DLER_DOWNLOAD_DIR")
+    if value is None:
+        value = values.get("download_dir")
+    path = Path(value).expanduser() if value else default_download_dir()
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise DlerError(
+            f"Could not create download directory: {path}: {error}",
+            "output_not_writable",
+        ) from error
+    if not os.access(path, os.W_OK):
+        raise DlerError(
+            f"Download directory is not writable: {path}",
+            "output_not_writable",
+        )
+    return path.resolve()
+
+
+def cookie_args(cookie_path: str | None) -> list[str]:
+    if not cookie_path:
+        return []
+    return ["--cookies", str(prepare_cookie_file(cookie_path))]
+
+
+def ytdlp_config_path() -> Path:
+    return config_path().parent / "yt-dlp.args"
+
+
+def ensure_ytdlp_config() -> Path:
+    path = ytdlp_config_path()
+    if not path.exists():
+        atomic_write_text(
+            path,
+            "# One yt-dlp option argument group per line.\n"
+            "# Example:\n"
+            "# --limit-rate 5M\n"
+            "# --proxy http://127.0.0.1:7890\n",
+        )
+    return path
+
+
+def parse_ytdlp_args_text(content: str) -> list[str]:
+    args: list[str] = []
+    for line_number, raw_line in enumerate(content.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            parts = shlex.split(line)
+        except ValueError as error:
+            raise DlerError(
+                f"Invalid yt-dlp setup on line {line_number}: {error}",
+                "invalid_ytdlp_setup",
+            ) from error
+        if not parts or not parts[0].startswith("-"):
+            raise DlerError(
+                f"yt-dlp setup line {line_number} must begin with an option",
+                "invalid_ytdlp_setup",
+            )
+        args.extend(parts)
+    return args
+
+
+def read_ytdlp_args(path: str | Path | None = None) -> list[str]:
+    source = Path(path).expanduser() if path else ytdlp_config_path()
+    try:
+        return parse_ytdlp_args_text(source.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise DlerError(f"Could not read yt-dlp setup: {error}", "ytdlp_setup_error") from error
+
+
+def fetch_info(
+    url: str,
+    *,
+    cookie_path: str | None = None,
+    extra_ytdlp_args: Sequence[str] | None = None,
+    timeout: float = 120,
+    ytdlp: str | None = None,
+) -> MediaInfo:
+    normalized_url = normalize_url(url)
+    executable = ytdlp or require_binary("yt-dlp")
+    command = [
+        executable,
+        *(extra_ytdlp_args or []),
+        "--dump-single-json",
+        "--no-playlist",
+        *cookie_args(cookie_path),
+        "--",
+        normalized_url,
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise DlerError("Timed out while reading video information", "timeout") from error
+    except OSError as error:
+        raise DlerError(f"Could not start yt-dlp: {error}", "process_error") from error
+
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or "Could not read video information"
+        raise DlerError(detail[-4000:], "ytdlp_error")
+
+    try:
+        payload = json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise DlerError("yt-dlp returned invalid JSON", "invalid_response") from error
+    if not isinstance(payload, dict):
+        raise DlerError("yt-dlp returned an invalid media object", "invalid_response")
+    return MediaInfo.from_ytdlp(payload)
+
+
+def build_download_command(
+    url: str,
+    *,
+    audio: bool = False,
+    output_dir: Path,
+    format_selector: str = "",
+    cookie_path: str | None = None,
+    extra_ytdlp_args: Sequence[str] | None = None,
+    ytdlp: str | None = None,
+) -> list[str]:
+    executable = ytdlp or require_binary("yt-dlp")
+    command = [
+        executable,
+        *(extra_ytdlp_args or []),
+        "--newline",
+        "--no-playlist",
+        *cookie_args(cookie_path),
+    ]
+    if audio:
+        command.extend(
+            [
+                "--format",
+                "ba/b",
+                "--extract-audio",
+                "--audio-format",
+                "mp3",
+                "--audio-quality",
+                "0",
+            ]
+        )
+    else:
+        command.extend(["--format", format_selector.strip() or "bv*+ba/b"])
+    command.extend(["--output", str(output_dir / "%(title)s.%(ext)s"), "--", url])
+    return command
+
+
+class DownloadManager:
+    """Runs a small yt-dlp queue and exposes snapshots safe for terminal UI use."""
+
+    def __init__(
+        self,
+        *,
+        output_dir: Path,
+        cookie_path: str | None = None,
+        max_concurrent: int = 3,
+        on_change: Callable[[], None] | None = None,
+        extra_ytdlp_args: Sequence[str] | None = None,
+        ytdlp: str | None = None,
+    ) -> None:
+        self.output_dir = output_dir
+        self.cookie_path = cookie_path
+        self.max_concurrent = max(1, max_concurrent)
+        self.on_change = on_change
+        self.extra_ytdlp_args = list(extra_ytdlp_args or [])
+        self.ytdlp = ytdlp
+        self._tasks: list[DownloadTask] = []
+        self._lock = threading.RLock()
+        self._active = 0
+        self._closed = False
+
+    def bind_output(self, output_dir: Path) -> None:
+        with self._lock:
+            self.output_dir = output_dir
+
+    def set_cookie(self, cookie_path: str | None) -> None:
+        with self._lock:
+            self.cookie_path = cookie_path
+
+    def set_extra_ytdlp_args(self, args: Sequence[str]) -> None:
+        with self._lock:
+            self.extra_ytdlp_args = list(args)
+
+    def add(self, url: str, title: str, kind: str = "video") -> str:
+        normalized_url = normalize_url(url)
+        task_id = uuid.uuid4().hex[:8]
+        with self._lock:
+            self._tasks.append(
+                DownloadTask(
+                    id=task_id,
+                    url=normalized_url,
+                    title=title.strip() or normalized_url,
+                    kind=kind,
+                )
+            )
+        self._notify()
+        return task_id
+
+    def download(self, url: str, title: str, kind: str = "video") -> str:
+        task_id = self.add(url, title, kind)
+        self.start(task_id)
+        return task_id
+
+    def update_title(self, url: str, title: str) -> None:
+        with self._lock:
+            changed = False
+            for task in self._tasks:
+                if task.url == url and task.title != title:
+                    task.title = title
+                    changed = True
+        if changed:
+            self._notify()
+
+    def start(self, task_id: str) -> bool:
+        with self._lock:
+            task = self._find_locked(task_id)
+            if not task or task.status not in {"pending", "queued"}:
+                return False
+            task.status = "queued"
+            self._fill_slots_locked()
+        self._notify()
+        return True
+
+    def start_all(self, kind: str | None = None) -> int:
+        count = 0
+        with self._lock:
+            for task in self._tasks:
+                if task.status != "pending":
+                    continue
+                if kind and task.kind != kind:
+                    continue
+                task.status = "queued"
+                count += 1
+            self._fill_slots_locked()
+        if count:
+            self._notify()
+        return count
+
+    def cancel(self, task_id: str) -> bool:
+        process: subprocess.Popen[str] | None = None
+        with self._lock:
+            task = self._find_locked(task_id)
+            if not task or task.status in {"completed", "error", "cancelled"}:
+                return False
+            task.cancel_requested = True
+            if task.process is None:
+                if task.status == "starting":
+                    task.status = "cancelling"
+                else:
+                    task.status = "cancelled"
+                    task.finished_at = now()
+            else:
+                process = task.process
+                task.status = "cancelling"
+        if process is not None and process.poll() is None:
+            self._signal_process(process, signal.SIGTERM)
+            threading.Thread(
+                target=self._force_kill_after, args=(process,), daemon=True
+            ).start()
+        self._notify()
+        return True
+
+    def retry(self, task_id: str) -> bool:
+        with self._lock:
+            task = self._find_locked(task_id)
+            if not task or task.status not in {"error", "cancelled"}:
+                return False
+            task.status = "queued"
+            task.progress = 0
+            task.speed = ""
+            task.eta = ""
+            task.error = ""
+            task.output_tail.clear()
+            task.cancel_requested = False
+            task.started_at = None
+            task.finished_at = None
+            self._fill_slots_locked()
+        self._notify()
+        return True
+
+    def clear_finished(self) -> int:
+        with self._lock:
+            previous = len(self._tasks)
+            self._tasks = [
+                task
+                for task in self._tasks
+                if task.status not in {"completed", "error", "cancelled"}
+            ]
+            removed = previous - len(self._tasks)
+        if removed:
+            self._notify()
+        return removed
+
+    def remove(self, task_id: str) -> bool:
+        with self._lock:
+            task = self._find_locked(task_id)
+            if not task:
+                return False
+            if task.status in {"starting", "downloading", "cancelling"}:
+                task.cancel_requested = True
+                process = task.process
+            else:
+                process = None
+                self._tasks.remove(task)
+        if process is not None and process.poll() is None:
+            self._signal_process(process, signal.SIGTERM)
+        if process is None:
+            self._notify()
+        return True
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [task.snapshot() for task in self._tasks]
+
+    def active_count(self) -> int:
+        with self._lock:
+            return self._active
+
+    def wait_for_idle(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._active == 0 and not any(
+                    task.status in {"pending", "queued"}
+                    for task in self._tasks
+                ):
+                    return True
+            time.sleep(0.02)
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            processes = [
+                task.process
+                for task in self._tasks
+                if task.process is not None and task.process.poll() is None
+            ]
+            for task in self._tasks:
+                if task.status in {"starting", "downloading", "cancelling"}:
+                    task.cancel_requested = True
+        for process in processes:
+            self._signal_process(process, signal.SIGTERM)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and any(
+            process.poll() is None for process in processes
+        ):
+            time.sleep(0.02)
+        for process in processes:
+            if process.poll() is None:
+                self._signal_process(process, signal.SIGKILL)
+
+    def _fill_slots_locked(self) -> None:
+        if self._closed:
+            return
+        while self._active < self.max_concurrent:
+            task = next(
+                (candidate for candidate in self._tasks if candidate.status == "queued"),
+                None,
+            )
+            if task is None:
+                return
+            task.status = "starting"
+            self._active += 1
+            threading.Thread(
+                target=self._run_task,
+                args=(task.id,),
+                daemon=True,
+                name=f"dler-download-{task.id}",
+            ).start()
+
+    def _run_task(self, task_id: str) -> None:
+        with self._lock:
+            task = self._find_locked(task_id)
+            if not task:
+                self._active = max(0, self._active - 1)
+                return
+            command = build_download_command(
+                task.url,
+                audio=task.kind == "audio",
+                output_dir=self.output_dir,
+                cookie_path=self.cookie_path,
+                extra_ytdlp_args=self.extra_ytdlp_args,
+                ytdlp=self.ytdlp,
+            )
+            task.started_at = now()
+
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+        except (DlerError, OSError) as error:
+            self._finish_error(task_id, f"Could not start yt-dlp: {error}")
+            return
+
+        with self._lock:
+            task.process = process
+            cancel_now = task.cancel_requested
+            if cancel_now:
+                task.status = "cancelling"
+            else:
+                task.status = "downloading"
+        if cancel_now:
+            self._signal_process(process, signal.SIGTERM)
+        self._notify()
+
+        assert process.stdout is not None
+        try:
+            for raw_line in process.stdout:
+                line = _ANSI_RE.sub("", raw_line).strip()
+                if not line:
+                    continue
+                with self._lock:
+                    task.output_tail.append(line)
+                    parsed = parse_progress(line)
+                    if parsed:
+                        task.progress, task.speed, task.eta = parsed
+                self._notify()
+        finally:
+            process.stdout.close()
+
+        return_code = process.wait()
+        with self._lock:
+            task.process = None
+            task.finished_at = now()
+            if task.cancel_requested:
+                task.status = "cancelled"
+            elif return_code == 0:
+                task.status = "completed"
+                task.progress = 100.0
+                task.speed = ""
+                task.eta = ""
+            else:
+                task.status = "error"
+                detail = "\n".join(task.output_tail).strip()
+                task.error = detail[-2000:] or f"yt-dlp exited with status {return_code}"
+            self._active = max(0, self._active - 1)
+            self._fill_slots_locked()
+        self._notify()
+
+    def _finish_error(self, task_id: str, message: str) -> None:
+        with self._lock:
+            task = self._find_locked(task_id)
+            if task:
+                task.status = "error"
+                task.error = message
+                task.process = None
+                task.finished_at = now()
+            self._active = max(0, self._active - 1)
+            self._fill_slots_locked()
+        self._notify()
+
+    def _signal_process(self, process: subprocess.Popen[str], sig: int) -> None:
+        try:
+            os.killpg(process.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            try:
+                process.send_signal(sig)
+            except ProcessLookupError:
+                pass
+
+    def _force_kill_after(self, process: subprocess.Popen[str]) -> None:
+        time.sleep(1.0)
+        if process.poll() is None:
+            self._signal_process(process, signal.SIGKILL)
+
+    def _find_locked(self, task_id: str) -> DownloadTask | None:
+        return next((task for task in self._tasks if task.id == task_id), None)
+
+    def _notify(self) -> None:
+        if self.on_change is None:
+            return
+        try:
+            self.on_change()
+        except Exception:
+            pass
+
+
+def doctor_checks(
+    *,
+    output_dir: Path | None = None,
+    cookie_path: str | None = None,
+) -> list[dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+    for name in ("yt-dlp", "mpv", "ffmpeg"):
+        path = find_binary(name)
+        checks.append(
+            {
+                "name": name,
+                "ok": bool(path),
+                "value": path or "missing",
+                "hint": "" if path else f"Install {name}",
+            }
+        )
+
+    if output_dir is None:
+        try:
+            output_dir = default_download_dir()
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            checks.append(
+                {
+                    "name": "download_directory",
+                    "ok": False,
+                    "value": str(default_download_dir()),
+                    "hint": str(error),
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "download_directory",
+                    "ok": os.access(output_dir, os.W_OK),
+                    "value": str(output_dir),
+                    "hint": "",
+                }
+            )
+    else:
+        checks.append(
+            {
+                "name": "download_directory",
+                "ok": output_dir.is_dir() and os.access(output_dir, os.W_OK),
+                "value": str(output_dir),
+                "hint": "",
+            }
+        )
+
+    checks.append(
+        {
+            "name": "cookie_auth",
+            "ok": True,
+            "value": cookie_path or "not configured (optional)",
+            "hint": "",
+        }
+    )
+    return checks
+
+
+def run_streaming(
+    command: Sequence[str],
+    *,
+    on_line: Callable[[str], None] | None = None,
+) -> int:
+    try:
+        process = subprocess.Popen(
+            list(command),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+    except OSError as error:
+        raise DlerError(f"Could not start process: {error}", "process_error") from error
+
+    assert process.stdout is not None
+    for line in process.stdout:
+        if on_line:
+            on_line(line.rstrip("\n"))
+    return process.wait()
