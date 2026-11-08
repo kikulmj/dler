@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
-import Qt.labs.platform
+import QtQuick.Dialogs
 
 Dialog {
     id: root
@@ -69,7 +69,7 @@ Dialog {
         fileMode: FileDialog.OpenFile
         nameFilters: [qsTr("Cookie files (*.txt *.cookies)"), qsTr("All files (*)")]
         onAccepted: {
-            cookiePathField.text = currentFile.toString().replace("file://", "")
+            cookiePathField.text = selectedFile.toString().replace("file://", "")
         }
     }
 }
