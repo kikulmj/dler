@@ -88,11 +88,16 @@ class DownloadTask:
     speed: str = ""
     eta: str = ""
     error: str = ""
+    format_selector: str = ""
+    audio_quality: str = "0"
     started_at: float | None = None
     finished_at: float | None = None
     process: subprocess.Popen[str] | None = field(default=None, repr=False)
     output_tail: deque[str] = field(default_factory=lambda: deque(maxlen=20), repr=False)
     cancel_requested: bool = field(default=False, repr=False)
+    pause_requested: bool = field(default=False, repr=False)
+    resume_status: str = field(default="", repr=False)
+    remove_requested: bool = field(default=False, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -105,6 +110,8 @@ class DownloadTask:
             "speed": self.speed,
             "eta": self.eta,
             "error": self.error,
+            "format_selector": self.format_selector,
+            "audio_quality": self.audio_quality,
         }
 
 
@@ -138,10 +145,17 @@ def format_seconds(value: float) -> str:
     return f"{minutes}:{seconds:02d}"
 
 
+_BLOCK_PARTIALS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+
+
 def progress_bar(progress: float, width: int) -> str:
     width = max(1, width)
-    filled = round(max(0.0, min(100.0, progress)) * width / 100)
-    return "#" * filled + "-" * (width - filled)
+    cells = max(0.0, min(100.0, progress)) * width / 100
+    full = int(cells)
+    partial = _BLOCK_PARTIALS[int((cells - full) * 8)]
+    if full + len(partial) > width:
+        partial = ""
+    return "█" * full + partial + "░" * (width - full - len(partial))
 
 
 def parse_progress(line: str) -> tuple[float, str, str] | None:
@@ -194,8 +208,64 @@ def guess_download_kind(url: str) -> str:
     return "audio" if Path(path).suffix in _AUDIO_EXTENSIONS else "video"
 
 
+@dataclass(frozen=True)
+class ModeSpec:
+    kind: str
+    label: str
+    description: str
+    format_selector: str = ""
+    audio_quality: str = "0"
+
+    @property
+    def audio(self) -> bool:
+        return self.kind == "audio"
+
+
+MODES: dict[str, ModeSpec] = {
+    "auto": ModeSpec("auto", "auto", "guess audio/video per URL"),
+    "video-best": ModeSpec(
+        "video", "video best", "best video + best audio", "bv*+ba/b"
+    ),
+    "video-1080": ModeSpec(
+        "video",
+        "video 1080p",
+        "up to 1080p",
+        "bv*[height<=1080]+ba/b[height<=1080]",
+    ),
+    "video-720": ModeSpec(
+        "video", "video 720p", "up to 720p", "bv*[height<=720]+ba/b[height<=720]"
+    ),
+    "audio-best": ModeSpec(
+        "audio", "audio best", "MP3 quality 0", audio_quality="0"
+    ),
+    "audio-high": ModeSpec(
+        "audio", "audio high", "MP3 quality 2", audio_quality="2"
+    ),
+}
+DEFAULT_MODE = "video-best"
+
+
+def resolve_mode(mode: str, url: str) -> ModeSpec:
+    key = mode.strip().lower() or "auto"
+    if key not in MODES:
+        raise DlerError(
+            "Unknown mode: "
+            + ", ".join(MODES),
+            "invalid_mode",
+        )
+    spec = MODES[key]
+    if spec.kind == "auto":
+        spec = MODES["audio-best" if guess_download_kind(url) == "audio" else "video-best"]
+    return spec
+
+
 def read_url_file(path: str | Path) -> list[str]:
     source = Path(path).expanduser()
+    if source.is_dir():
+        raise DlerError(
+            f"/import expects a URL list file, not a directory: {source}",
+            "url_file_is_directory",
+        )
     if not source.is_file():
         raise DlerError(f"URL list not found: {source}", "url_file_not_found")
     try:
@@ -541,6 +611,53 @@ def cookie_args(cookie_path: str | None) -> list[str]:
     return ["--cookies", str(prepare_cookie_file(cookie_path))]
 
 
+_YT_DLP_BROWSERS = {
+    "firefox": "firefox",
+    "chrome": "chrome",
+    "google-chrome": "chrome",
+    "chromium": "chromium",
+    "brave": "brave",
+    "edge": "edge",
+    "microsoft-edge": "edge",
+    "opera": "opera",
+    "vivaldi": "vivaldi",
+    "whale": "whale",
+}
+
+
+def detect_default_browser(config: dict[str, Any] | None = None) -> str | None:
+    values = config if config is not None else load_config()
+    override = os.environ.get("DLER_BROWSER_COOKIE")
+    if override is None:
+        override = values.get("browser")
+    if override is not None:
+        return str(override).strip() or None
+    try:
+        completed = subprocess.run(
+            ["xdg-settings", "get", "default-web-browser"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    desktop = completed.stdout.strip().lower()
+    stem = desktop.removesuffix(".desktop")
+    for fragment, browser in _YT_DLP_BROWSERS.items():
+        if fragment in stem:
+            return browser
+    return None
+
+
+def browser_cookie_args(browser: str | None) -> list[str]:
+    if not browser:
+        return []
+    return ["--cookies-from-browser", browser]
+
+
 def ytdlp_config_path() -> Path:
     return config_path().parent / "yt-dlp.args"
 
@@ -597,6 +714,7 @@ def fetch_info(
     extra_ytdlp_args: Sequence[str] | None = None,
     timeout: float = 120,
     ytdlp: str | None = None,
+    browser: str | None = None,
 ) -> MediaInfo:
     normalized_url = normalize_url(url)
     executable = ytdlp or require_binary("yt-dlp")
@@ -606,6 +724,7 @@ def fetch_info(
         "--dump-single-json",
         "--no-playlist",
         *cookie_args(cookie_path),
+        *(browser_cookie_args(browser) if not cookie_path else []),
         "--",
         normalized_url,
     ]
@@ -641,9 +760,11 @@ def build_download_command(
     audio: bool = False,
     output_dir: Path,
     format_selector: str = "",
+    audio_quality: str = "0",
     cookie_path: str | None = None,
     extra_ytdlp_args: Sequence[str] | None = None,
     ytdlp: str | None = None,
+    browser: str | None = None,
 ) -> list[str]:
     executable = ytdlp or require_binary("yt-dlp")
     command = [
@@ -652,6 +773,7 @@ def build_download_command(
         "--newline",
         "--no-playlist",
         *cookie_args(cookie_path),
+        *(browser_cookie_args(browser) if not cookie_path else []),
     ]
     if audio:
         command.extend(
@@ -662,7 +784,7 @@ def build_download_command(
                 "--audio-format",
                 "mp3",
                 "--audio-quality",
-                "0",
+                audio_quality,
             ]
         )
     else:
@@ -679,6 +801,7 @@ class DownloadManager:
         *,
         output_dir: Path,
         cookie_path: str | None = None,
+        browser_cookie: str | None = None,
         max_concurrent: int = 3,
         on_change: Callable[[], None] | None = None,
         extra_ytdlp_args: Sequence[str] | None = None,
@@ -686,6 +809,7 @@ class DownloadManager:
     ) -> None:
         self.output_dir = output_dir
         self.cookie_path = cookie_path
+        self.browser_cookie = browser_cookie
         self.max_concurrent = max(1, max_concurrent)
         self.on_change = on_change
         self.extra_ytdlp_args = list(extra_ytdlp_args or [])
@@ -703,11 +827,22 @@ class DownloadManager:
         with self._lock:
             self.cookie_path = cookie_path
 
+    def set_browser_cookie(self, browser: str | None) -> None:
+        with self._lock:
+            self.browser_cookie = browser
+
     def set_extra_ytdlp_args(self, args: Sequence[str]) -> None:
         with self._lock:
             self.extra_ytdlp_args = list(args)
 
-    def add(self, url: str, title: str, kind: str = "video") -> str:
+    def add(
+        self,
+        url: str,
+        title: str,
+        kind: str = "video",
+        format_selector: str = "",
+        audio_quality: str = "0",
+    ) -> str:
         normalized_url = normalize_url(url)
         task_id = uuid.uuid4().hex[:8]
         with self._lock:
@@ -717,13 +852,22 @@ class DownloadManager:
                     url=normalized_url,
                     title=title.strip() or normalized_url,
                     kind=kind,
+                    format_selector=format_selector,
+                    audio_quality=audio_quality,
                 )
             )
         self._notify()
         return task_id
 
-    def download(self, url: str, title: str, kind: str = "video") -> str:
-        task_id = self.add(url, title, kind)
+    def download(
+        self,
+        url: str,
+        title: str,
+        kind: str = "video",
+        format_selector: str = "",
+        audio_quality: str = "0",
+    ) -> str:
+        task_id = self.add(url, title, kind, format_selector, audio_quality)
         self.start(task_id)
         return task_id
 
@@ -764,6 +908,7 @@ class DownloadManager:
 
     def cancel(self, task_id: str) -> bool:
         process: subprocess.Popen[str] | None = None
+        was_paused = False
         with self._lock:
             task = self._find_locked(task_id)
             if not task or task.status in {"completed", "error", "cancelled"}:
@@ -778,13 +923,116 @@ class DownloadManager:
             else:
                 process = task.process
                 task.status = "cancelling"
+                was_paused = task.pause_requested
         if process is not None and process.poll() is None:
+            if was_paused:
+                self._signal_process(process, signal.SIGCONT)
             self._signal_process(process, signal.SIGTERM)
             threading.Thread(
                 target=self._force_kill_after, args=(process,), daemon=True
             ).start()
         self._notify()
         return True
+
+    def pause(self, task_id: str) -> bool:
+        process: subprocess.Popen[str] | None = None
+        with self._lock:
+            task = self._find_locked(task_id)
+            if not task or task.status not in {
+                "pending",
+                "queued",
+                "starting",
+                "downloading",
+            }:
+                return False
+            task.resume_status = task.status
+            task.pause_requested = True
+            task.status = "paused"
+            process = task.process
+        if process is not None and process.poll() is None:
+            self._signal_process(process, signal.SIGSTOP)
+        self._notify()
+        return True
+
+    def resume(self, task_id: str) -> bool:
+        process: subprocess.Popen[str] | None = None
+        with self._lock:
+            task = self._find_locked(task_id)
+            if not task or task.status != "paused":
+                return False
+            target = task.resume_status if task.resume_status in {
+                "pending",
+                "queued",
+                "starting",
+                "downloading",
+            } else "queued"
+            task.pause_requested = False
+            task.status = target
+            task.resume_status = ""
+            process = task.process
+            if target == "queued":
+                self._fill_slots_locked()
+        if process is not None and process.poll() is None:
+            self._signal_process(process, signal.SIGCONT)
+        self._notify()
+        return True
+
+    def pause_all(self) -> int:
+        processes: list[subprocess.Popen[str]] = []
+        count = 0
+        with self._lock:
+            for task in self._tasks:
+                if task.status not in {
+                    "pending",
+                    "queued",
+                    "starting",
+                    "downloading",
+                }:
+                    continue
+                task.resume_status = task.status
+                task.pause_requested = True
+                task.status = "paused"
+                count += 1
+                if task.process is not None:
+                    processes.append(task.process)
+        for process in processes:
+            if process.poll() is None:
+                self._signal_process(process, signal.SIGSTOP)
+        if count:
+            self._notify()
+        return count
+
+    def resume_all(self) -> int:
+        processes: list[subprocess.Popen[str]] = []
+        count = 0
+        with self._lock:
+            for task in self._tasks:
+                if task.status != "paused":
+                    continue
+                target = task.resume_status if task.resume_status in {
+                    "pending",
+                    "queued",
+                    "starting",
+                    "downloading",
+                } else "queued"
+                task.pause_requested = False
+                task.status = target
+                task.resume_status = ""
+                count += 1
+                if task.process is not None:
+                    processes.append(task.process)
+            if count:
+                self._fill_slots_locked()
+        for process in processes:
+            if process.poll() is None:
+                self._signal_process(process, signal.SIGCONT)
+        if count:
+            self._notify()
+        return count
+
+    def paused_count(self) -> int:
+        with self._lock:
+            return sum(1 for task in self._tasks if task.status == "paused")
 
     def retry(self, task_id: str) -> bool:
         with self._lock:
@@ -798,6 +1046,9 @@ class DownloadManager:
             task.error = ""
             task.output_tail.clear()
             task.cancel_requested = False
+            task.pause_requested = False
+            task.resume_status = ""
+            task.remove_requested = False
             task.started_at = None
             task.finished_at = None
             self._fill_slots_locked()
@@ -822,14 +1073,26 @@ class DownloadManager:
             task = self._find_locked(task_id)
             if not task:
                 return False
-            if task.status in {"starting", "downloading", "cancelling"}:
+            if task.process is not None or task.status in {
+                "starting",
+                "downloading",
+                "cancelling",
+            }:
                 task.cancel_requested = True
+                task.remove_requested = True
                 process = task.process
+                was_paused = task.pause_requested
             else:
                 process = None
+                was_paused = False
                 self._tasks.remove(task)
         if process is not None and process.poll() is None:
+            if was_paused:
+                self._signal_process(process, signal.SIGCONT)
             self._signal_process(process, signal.SIGTERM)
+            threading.Thread(
+                target=self._force_kill_after, args=(process,), daemon=True
+            ).start()
         if process is None:
             self._notify()
         return True
@@ -863,9 +1126,10 @@ class DownloadManager:
                 if task.process is not None and task.process.poll() is None
             ]
             for task in self._tasks:
-                if task.status in {"starting", "downloading", "cancelling"}:
+                if task.status in {"starting", "downloading", "paused", "cancelling"}:
                     task.cancel_requested = True
         for process in processes:
+            self._signal_process(process, signal.SIGCONT)
             self._signal_process(process, signal.SIGTERM)
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and any(
@@ -905,7 +1169,10 @@ class DownloadManager:
                 task.url,
                 audio=task.kind == "audio",
                 output_dir=self.output_dir,
+                format_selector=task.format_selector,
+                audio_quality=task.audio_quality,
                 cookie_path=self.cookie_path,
+                browser=self.browser_cookie,
                 extra_ytdlp_args=self.extra_ytdlp_args,
                 ytdlp=self.ytdlp,
             )
@@ -927,12 +1194,17 @@ class DownloadManager:
         with self._lock:
             task.process = process
             cancel_now = task.cancel_requested
+            pause_now = task.pause_requested
             if cancel_now:
                 task.status = "cancelling"
+            elif pause_now:
+                task.status = "paused"
             else:
                 task.status = "downloading"
         if cancel_now:
             self._signal_process(process, signal.SIGTERM)
+        elif pause_now:
+            self._signal_process(process, signal.SIGSTOP)
         self._notify()
 
         assert process.stdout is not None
@@ -965,6 +1237,8 @@ class DownloadManager:
                 task.status = "error"
                 detail = "\n".join(task.output_tail).strip()
                 task.error = detail[-2000:] or f"yt-dlp exited with status {return_code}"
+            if task.remove_requested and task in self._tasks:
+                self._tasks.remove(task)
             self._active = max(0, self._active - 1)
             self._fill_slots_locked()
         self._notify()
@@ -977,6 +1251,8 @@ class DownloadManager:
                 task.error = message
                 task.process = None
                 task.finished_at = now()
+                if task.remove_requested:
+                    self._tasks.remove(task)
             self._active = max(0, self._active - 1)
             self._fill_slots_locked()
         self._notify()
@@ -1011,6 +1287,7 @@ def doctor_checks(
     *,
     output_dir: Path | None = None,
     cookie_path: str | None = None,
+    browser_cookie: str | None = None,
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     for name in ("yt-dlp", "mpv", "ffmpeg"):
@@ -1061,6 +1338,15 @@ def doctor_checks(
             "name": "cookie_auth",
             "ok": True,
             "value": cookie_path or "not configured (optional)",
+            "hint": "",
+        }
+    )
+    checks.append(
+        {
+            "name": "browser_cookie",
+            "ok": True,
+            "value": browser_cookie
+            or "no supported default browser detected",
             "hint": "",
         }
     )

@@ -6,69 +6,75 @@ import locale
 import os
 import queue
 import re
+import select
 import shlex
 import shutil
 import subprocess
 import sys
-import textwrap
+import termios
 import threading
 import time
+import unicodedata
 from collections import deque
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .core import (
+    DEFAULT_MODE,
     DlerError,
     DownloadManager,
     MediaInfo,
+    MODES,
     atomic_write_text,
     complete_path,
     cookie_summary,
     default_cookie_path,
+    detect_default_browser,
     doctor_checks,
     ensure_ytdlp_config,
     fetch_info,
-    guess_download_kind,
     inspect_cookie_text,
     load_config,
     normalize_url,
     parse_ytdlp_args_text,
     path_suggestions,
     prepare_cookie_file,
-    progress_bar,
     read_url_file,
     read_ytdlp_args,
     resolve_cookie,
+    resolve_mode,
     resolve_output_dir,
     save_config,
     shorten_url,
     ytdlp_config_path,
 )
+from .theme import (
+    Rgb,
+    basic_curses_color,
+    nearest_xterm_color,
+    palette_for_background,
+    parse_osc_background,
+    parse_hex_color,
+    terminal_background,
+)
 
 
 SLASH_COMMANDS = {
-    "/url": "download URL using the best automatic quality",
+    "/url": "download URL using the configured quality",
     "/cookie": "set cookie file path or clear",
     "/output": "set download directory",
-    "/import": "queue URLs from a text file",
-    "/video": "download best video + best audio",
-    "/audio": "download best audio as MP3 quality 0",
-    "/play": "play current/argument URL with mpv",
-    "/start": "start pending queue items",
+    "/import": "import multiple URLs from a text file",
+    "/quality": "set download quality",
+    "/queue": "select downloads; p play · s stop · d delete · r retry",
     "/clear": "clear finished queue items",
-    "/cancel": "cancel selected or indexed task",
-    "/retry": "retry selected or indexed task",
-    "/select": "select a queue item by index",
-    "/setup": "open yt-dlp setup editor",
     "/doctor": "check dependencies and paths",
-    "/status": "show queue and configuration status",
     "/help": "show command help",
     "/quit": "quit dler",
 }
 
 BANG_COMMANDS = {
-    "!c": "open the Cookie text editor",
+    "!cookie": "open the Cookie text editor",
     "!setup": "open the yt-dlp setup text editor",
 }
 
@@ -77,16 +83,176 @@ COMMANDS_WITH_ARGUMENTS = {
     "/cookie",
     "/output",
     "/import",
-    "/video",
-    "/audio",
-    "/play",
-    "/cancel",
-    "/retry",
-    "/select",
+    "/mode",
+    "/quality",
 }
 
 PATH_COMMANDS = {"/cookie", "/output", "/import"}
+CHOICE_COMMANDS = {"/mode", "/quality"}
+HIDDEN_COMMANDS = {"/mode", "/log", "/h", "/q"}
+QUALITY_ALIASES = {
+    "best": "video-best",
+    "highest": "video-best",
+    "1080": "video-1080",
+    "1080p": "video-1080",
+    "720": "video-720",
+    "720p": "video-720",
+    "audio": "audio-best",
+    "audio-best": "audio-best",
+    "audio-high": "audio-high",
+    "auto": "auto",
+}
+CONTENT_MAX_WIDTH = 110
+MIN_UI_WIDTH = 60
+MIN_UI_HEIGHT = 20
 URL_IN_TEXT_RE = re.compile(r"https?://[^\s)]+")
+
+
+def cell_width(character: str) -> int:
+    """Return terminal cell width without introducing a wcwidth dependency."""
+    if not character:
+        return 0
+    if unicodedata.combining(character) or unicodedata.category(character) in {
+        "Cc",
+        "Cf",
+        "Mn",
+        "Me",
+    }:
+        return 0
+    return 2 if unicodedata.east_asian_width(character) in {"W", "F"} else 1
+
+
+def display_width(text: str) -> int:
+    return sum(cell_width(character) for character in text)
+
+
+def slice_cells(text: str, width: int, *, tail: bool = False) -> str:
+    """Take at most ``width`` cells from the start or end of ``text``."""
+    if width <= 0:
+        return ""
+    selected: list[str] = []
+    used = 0
+    source = reversed(text) if tail else text
+    for character in source:
+        character_width = cell_width(character)
+        if used + character_width > width:
+            break
+        selected.append(character)
+        used += character_width
+    if tail:
+        selected.reverse()
+    return "".join(selected)
+
+
+def fit_text(text: str, width: int, *, tail: bool = False) -> str:
+    """Clip text to a cell width, adding an ellipsis when needed."""
+    if width <= 0:
+        return ""
+    if display_width(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    return slice_cells(text, width - 1, tail=tail) + "…"
+
+
+def wrap_text(text: str, width: int) -> list[str]:
+    """Wrap display-width-aware while preserving words where possible."""
+    width = max(1, width)
+    if not text:
+        return [""]
+    lines: list[str] = []
+    remaining = text
+    while remaining:
+        if display_width(remaining) <= width:
+            lines.append(remaining)
+            break
+        line = slice_cells(remaining, width)
+        if not line:
+            lines.append("…")
+            break
+        if len(line) < len(remaining):
+            split = line.rfind(" ")
+            if split >= max(1, len(line) // 2):
+                line = line[:split]
+        lines.append(line)
+        remaining = remaining[len(line) :].lstrip()
+    return lines or [""]
+
+
+def content_bounds(terminal_width: int) -> tuple[int, int]:
+    column_width = min(max(1, terminal_width), CONTENT_MAX_WIDTH)
+    return (terminal_width - column_width) // 2, column_width
+
+
+def progress_segments(progress: float, width: int) -> tuple[str, str]:
+    """Return completed and remaining progress-bar glyphs."""
+    width = max(1, width)
+    progress = max(0.0, min(100.0, progress))
+    done_cells = round(width * progress / 100)
+    if done_cells >= width:
+        return "━" * width, ""
+    if done_cells <= 0:
+        return "", "─" * width
+    return "━" * (done_cells - 1) + "╸", "─" * (width - done_cells)
+
+
+def queue_window(
+    tasks: list[dict[str, Any]],
+    selected: int,
+    visible_count: int,
+    follow: bool,
+) -> tuple[int, int]:
+    """Return the visible queue start and selected index."""
+    visible_count = max(1, visible_count)
+    if not tasks:
+        return 0, 0
+    if follow:
+        follow_index = next(
+            (
+                index
+                for index, task in enumerate(tasks)
+                if task["status"] in {"starting", "downloading", "paused"}
+            ),
+            None,
+        )
+        if follow_index is not None:
+            return (
+                min(follow_index, max(0, len(tasks) - visible_count)),
+                follow_index,
+            )
+        selected = len(tasks) - 1
+    selected = max(0, min(selected, len(tasks) - 1))
+    start = max(
+        0,
+        min(selected - visible_count + 1, len(tasks) - visible_count),
+    )
+    return start, selected
+
+
+def queue_row_selected(
+    queue_mode: bool,
+    index: int,
+    selected: int,
+) -> bool:
+    return queue_mode and index == selected
+
+
+def palette_window(
+    total: int,
+    selected: int,
+    max_visible: int = 10,
+) -> tuple[int, int]:
+    """Return a fixed-height browser window for palette entries."""
+    total = max(0, total)
+    if total == 0:
+        return 0, 0
+    visible = min(total, max(1, max_visible))
+    selected = max(0, min(selected, total - 1))
+    start = max(
+        0,
+        min(selected - visible + 1, total - visible),
+    )
+    return start, visible
 
 
 class DlerTUI:
@@ -97,17 +263,26 @@ class DlerTUI:
         initial_url: str = "",
         cookie_path: str | None = None,
         output_dir: Path,
+        browser_cookie: str | None = None,
+        terminal_background_rgb: Rgb | None = None,
         startup_messages: list[str] | None = None,
     ) -> None:
         self.screen = screen
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.url = initial_url.strip()
+        self.context_url = ""
+        self.context_urls: set[str] = set()
+        self.context_seen_tasks = False
         self.info: MediaInfo | None = None
         self.cookie_path = cookie_path
+        self.browser_cookie = browser_cookie
+        self.terminal_background_rgb = (
+            terminal_background_rgb or terminal_background()
+        )
+        self.palette = palette_for_background(self.terminal_background_rgb)
         self.output_dir = output_dir
-        self.loading = False
-        self.fetch_url = ""
         self.mode = "main"
+        self.focus = "composer"
         self.composer = ""
         self.composer_cursor = 0
         self.history: list[str] = []
@@ -118,11 +293,25 @@ class DlerTUI:
         self.quit_armed = False
         self.running = True
         self.selected = 0
+        self.queue_follow = True
         self.spinner_index = 0
         self.help_visible = False
+        self.log_visible = False
         self.seen_statuses: dict[str, str] = {}
         self.colors: dict[str, int] = {}
         self.config = load_config()
+        self.download_mode = str(
+            self.config.get("mode") or DEFAULT_MODE
+        ).strip().lower()
+        if self.download_mode not in MODES:
+            self.download_mode = DEFAULT_MODE
+        self.truecolor = False
+        self._origin_x = 0
+        self._content_width = 0
+        self._ui_dirty = True
+        self._screen_size = (0, 0)
+        self._spinner_value: int | None = None
+        self._task_signature: tuple[Any, ...] = ()
 
         try:
             self.extra_ytdlp_args = read_ytdlp_args()
@@ -133,6 +322,7 @@ class DlerTUI:
         self.manager = DownloadManager(
             output_dir=self.output_dir,
             cookie_path=self.cookie_path,
+            browser_cookie=self.browser_cookie,
             extra_ytdlp_args=self.extra_ytdlp_args,
             on_change=lambda: self.events.put(("refresh", None)),
         )
@@ -155,8 +345,9 @@ class DlerTUI:
         locale.setlocale(locale.LC_ALL, "")
         self._setup_terminal()
         if self.url:
-            self._submit_prompt(self.url)
-        self._log("Ready. Type a URL or /help. Use !c and !setup for editors.")
+            self._start_download(self.url)
+        self._log_cookie_source()
+        self._log("Ready. Type a URL or /help. Use !cookie and !setup for editors.")
 
         while self.running:
             while True:
@@ -164,17 +355,31 @@ class DlerTUI:
                     event, payload = self.events.get_nowait()
                 except queue.Empty:
                     break
-                if event == "info":
-                    self.loading = False
+                if event == "metadata":
+                    task_url, payload = payload
                     if isinstance(payload, MediaInfo):
                         self.info = payload
-                        self.manager.update_title(self.fetch_url, payload.title)
-                        self._log(f"Loaded metadata: {payload.title}", "success")
+                        self.manager.update_title(str(task_url), payload.title)
                     else:
                         self._log(str(payload), "error")
+                    self._ui_dirty = True
+                elif event == "refresh":
+                    self._ui_dirty = True
+                elif event == "task_title":
+                    task_url, title = payload
+                    self.manager.update_title(str(task_url), str(title))
+                    self._ui_dirty = True
             self._poll_tasks()
+            delay = 0.12 if self.manager.active_count() else 0.25
+            try:
+                readable = select.select([sys.stdin.fileno()], [], [], delay)[0]
+            except (OSError, ValueError):
+                readable = []
+            if readable:
+                while self.running and self._handle_key():
+                    pass
+                self._ui_dirty = True
             self._render()
-            self._handle_key()
 
         self.manager.close()
         curses.curs_set(1)
@@ -184,7 +389,7 @@ class DlerTUI:
         curses.raw()
         curses.noecho()
         self.screen.keypad(True)
-        self.screen.timeout(100)
+        self.screen.timeout(0)
         try:
             curses.curs_set(1)
         except curses.error:
@@ -193,78 +398,241 @@ class DlerTUI:
             curses.start_color()
             try:
                 curses.use_default_colors()
-                background = -1
             except curses.error:
-                background = curses.COLOR_BLACK
-            extended = curses.COLORS >= 256
-            curses.init_pair(1, 81 if extended else curses.COLOR_CYAN, background)
-            curses.init_pair(2, 114 if extended else curses.COLOR_GREEN, background)
-            curses.init_pair(3, 221 if extended else curses.COLOR_YELLOW, background)
-            curses.init_pair(4, 203 if extended else curses.COLOR_RED, background)
-            curses.init_pair(5, 252 if extended else curses.COLOR_WHITE, background)
-            curses.init_pair(6, 177 if extended else curses.COLOR_MAGENTA, background)
-            curses.init_pair(7, 111 if extended else curses.COLOR_BLUE, background)
-            if extended:
-                curses.init_pair(8, 245, background)
-                curses.init_pair(9, 252, 235)
-                curses.init_pair(10, 252, 235)
-                curses.init_pair(11, 177, 235)
-                curses.init_pair(12, 221, 235)
-                curses.init_pair(13, 81, 235)
-                curses.init_pair(14, 81, 235)
-                curses.init_pair(15, 252, 238)
-            self.colors = {
-                "accent": curses.color_pair(1),
-                "info": curses.color_pair(7),
-                "success": curses.color_pair(2),
-                "warning": curses.color_pair(3),
-                "error": curses.color_pair(4),
-                "text": curses.color_pair(5),
-                "command": curses.color_pair(6),
-                "muted": curses.color_pair(8) if extended else curses.color_pair(5),
-                "dim": curses.color_pair(8) if extended else curses.color_pair(5),
-                "surface": (
-                    curses.color_pair(9) if extended else curses.A_REVERSE
-                ),
-                "header": (
-                    curses.color_pair(10) if extended else curses.color_pair(1)
-                    | curses.A_REVERSE
-                ),
-                "chip_url": (
-                    curses.color_pair(13) if extended else curses.color_pair(1)
-                    | curses.A_REVERSE
-                ),
-                "chip_command": (
-                    curses.color_pair(11) if extended else curses.color_pair(6)
-                    | curses.A_REVERSE
-                ),
-                "chip_action": (
-                    curses.color_pair(12) if extended else curses.color_pair(3)
-                    | curses.A_REVERSE
-                ),
-                "surface_accent": (
-                    curses.color_pair(14) if extended else curses.color_pair(1)
-                ),
-                "selection": (
-                    curses.color_pair(15) if extended else curses.color_pair(5)
-                    | curses.A_REVERSE
-                ),
+                pass
+            colorterm = os.environ.get("COLORTERM", "").lower()
+            self.truecolor = (
+                "NO_COLOR" not in os.environ
+                and colorterm in {"truecolor", "24bit"}
+                and curses.COLORS >= 256
+                and curses.COLOR_PAIRS >= 32
+                and curses.can_change_color()
+                and (
+                    hasattr(curses, "init_extended_color")
+                    or hasattr(curses, "init_color")
+                )
+            )
+            self._init_colors()
+        self._ui_dirty = True
+
+    def _init_colors(self) -> None:
+        active_palette = self.palette
+        roles = tuple(active_palette)
+        color_ids: dict[str, int] = {}
+        for offset, role in enumerate(roles):
+            red, green, blue = active_palette[role]
+            if self.truecolor:
+                color_index = 16 + offset
+                try:
+                    if hasattr(curses, "init_extended_color"):
+                        curses.init_extended_color(
+                            color_index,
+                            red * 1000 // 255,
+                            green * 1000 // 255,
+                            blue * 1000 // 255,
+                        )
+                    else:
+                        curses.init_color(
+                            color_index,
+                            red * 1000 // 255,
+                            green * 1000 // 255,
+                            blue * 1000 // 255,
+                        )
+                except curses.error:
+                    self.truecolor = False
+                    color_ids.clear()
+                    break
+                color_ids[role] = color_index
+            elif curses.COLORS >= 256:
+                color_ids[role] = nearest_xterm_color((red, green, blue))
+            else:
+                color_ids[role] = basic_curses_color((red, green, blue))
+        if not self.truecolor:
+            color_ids = {
+                role: (
+                    nearest_xterm_color(rgb)
+                    if curses.COLORS >= 256
+                    else basic_curses_color(rgb)
+                )
+                for role, rgb in active_palette.items()
             }
 
-    def _handle_key(self) -> None:
+        try:
+            default_background = -1
+            curses.init_pair(31, color_ids["text"], default_background)
+        except curses.error:
+            default_background = curses.COLOR_BLACK
+
+        def pair(
+            index: int,
+            foreground: str,
+            background: str | None = None,
+        ) -> int:
+            curses.init_pair(
+                index,
+                color_ids[foreground],
+                (
+                    default_background
+                    if background is None
+                    else color_ids[background]
+                ),
+            )
+            return curses.color_pair(index)
+
+        self.colors = {
+            "accent": pair(1, "accent"),
+            "info": pair(2, "text"),
+            "success": pair(3, "success"),
+            "warning": pair(4, "dim"),
+            "error": pair(5, "error"),
+            "text": pair(6, "text"),
+            "command": pair(7, "accent"),
+            "muted": pair(8, "dim"),
+            "dim": pair(9, "dim"),
+            "rule": pair(10, "rule"),
+            "surface": pair(11, "text"),
+            "header": pair(12, "text"),
+            "chip_url": pair(13, "dim"),
+            "chip_command": pair(14, "dim"),
+            "chip_action": pair(15, "dim"),
+            "surface_accent": pair(16, "accent"),
+            "selection": pair(17, "selection_text", "selection_list"),
+            "selection_queue": pair(18, "selection_text", "selection_queue"),
+            "selection_accent": pair(19, "selection_accent", "selection_list"),
+            "selection_queue_accent": pair(
+                20, "selection_accent", "selection_queue"
+            ),
+            "selection_dim": pair(21, "selection_dim", "selection_list"),
+            "selection_queue_dim": pair(
+                22, "selection_dim", "selection_queue"
+            ),
+            "progress_todo": pair(23, "progress_todo"),
+            "background": pair(24, "text"),
+            "error_selection": pair(
+                25, "selection_error", "selection_list"
+            ),
+            "error_queue_selection": pair(
+                26, "selection_error", "selection_queue"
+            ),
+            "success_selection": pair(
+                27, "selection_success", "selection_list"
+            ),
+            "success_queue_selection": pair(
+                28, "selection_success", "selection_queue"
+            ),
+            "progress_todo_selection": pair(
+                29, "selection_progress_todo", "selection_list"
+            ),
+            "progress_todo_queue": pair(
+                30, "selection_progress_todo", "selection_queue"
+            ),
+        }
+
+    def _handle_key(self) -> bool:
         try:
             key = self.screen.get_wch()
         except curses.error:
-            return
+            return False
+        self._dispatch_key(key)
+        return True
+
+    def _dispatch_key(self, key: int | str) -> None:
+        self._ui_dirty = True
         if key == curses.KEY_RESIZE:
+            self._sync_terminal_size()
             return
         if self.help_visible:
             self.help_visible = False
             return
+        if self.log_visible:
+            self.log_visible = False
+            return
         if self.mode == "editor":
             self._handle_editor_key(key)
+        elif self.focus == "queue":
+            self._handle_queue_key(key)
         else:
             self._handle_composer_key(key)
+
+    def _handle_queue_key(self, key: int | str) -> None:
+        if key in {"\x11", "\x03"}:
+            self._request_quit()
+            return
+        if key in {"\x1b", "\t", "q"}:
+            self._set_focus("composer")
+            return
+        tasks = self.manager.snapshot()
+        if key in {curses.KEY_UP, "k"}:
+            if tasks:
+                self.queue_follow = False
+                self.selected = max(0, self.selected - 1)
+            return
+        if key in {curses.KEY_DOWN, "j"}:
+            if tasks:
+                self.queue_follow = False
+                self.selected = min(len(tasks) - 1, self.selected + 1)
+            return
+        if not tasks:
+            return
+        self.selected = min(self.selected, len(tasks) - 1)
+        task = tasks[self.selected]
+        task_id = str(task["id"])
+        if key in {"s", "c"}:
+            if self.manager.cancel(task_id):
+                self._log(f"Stopped: {task['title']}", "warning")
+        elif key == " ":
+            if task["status"] == "paused":
+                if self.manager.resume(task_id):
+                    self._log(f"Resumed: {task['title']}", "success")
+            elif self.manager.pause(task_id):
+                self._log(f"Paused: {task['title']}", "warning")
+            else:
+                self._log(
+                    f"Cannot pause {task['status']} item: {task['title']}",
+                    "warning",
+                )
+        elif key == "p":
+            self._play(str(task["url"]))
+        elif key == "a":
+            count = self.manager.pause_all()
+            if count:
+                self._log(f"Paused {count} item(s)", "warning")
+            else:
+                count = self.manager.resume_all()
+                if count:
+                    self._log(f"Resumed {count} item(s)", "success")
+                else:
+                    self._log("No pausable queue items")
+        elif key == "r":
+            if self.manager.retry(task_id):
+                self._log(f"Retrying: {task['title']}", "success")
+            else:
+                self._log("Only failed or cancelled items can be retried", "warning")
+        elif key in {"d", "x"}:
+            # TODO: The delete confirmation flow is intentionally undecided.
+            if self.manager.remove(task_id):
+                self._log(f"Removed: {task['title']}")
+                if self.selected >= len(self.manager.snapshot()):
+                    self.selected = max(0, len(self.manager.snapshot()) - 1)
+        elif key in {"\n", "\r"}:
+            count = self.manager.start_all()
+            self._log(f"Started {count} pending download(s)")
+
+    def _set_focus(self, focus: str) -> None:
+        if focus != "queue":
+            self.queue_follow = True
+        elif self.queue_follow:
+            self.selected = queue_window(
+                self.manager.snapshot(),
+                self.selected,
+                1,
+                True,
+            )[1]
+        self.focus = focus
+        try:
+            curses.curs_set(1 if focus == "composer" else 0)
+        except curses.error:
+            pass
 
     def _handle_composer_key(self, key: int | str) -> None:
         if key in {"\n", "\r"}:
@@ -296,6 +664,9 @@ class DlerTUI:
             self._reset_palette()
             return
         if key == "\t":
+            if not self.composer.strip():
+                self._set_focus("queue")
+                return
             if not self._accept_palette(execute_exact=False):
                 self._complete_composer()
             return
@@ -351,6 +722,9 @@ class DlerTUI:
             )
             self._reset_palette()
             return
+        if key == "?" and not self.composer:
+            self.help_visible = True
+            return
         if isinstance(key, str) and key.isprintable():
             self._insert_composer(key)
 
@@ -368,28 +742,33 @@ class DlerTUI:
         value = self.composer.strip()
         if " " in value or "\t" in value:
             command, _, argument = value.partition(" ")
-            if command not in PATH_COMMANDS:
-                return []
-            suggestions = path_suggestions(
-                argument,
-                directories_only=command == "/output",
-            )
-            entries: list[tuple[str, str, str]] = []
-            for path in suggestions:
-                is_dir = path.is_dir()
-                literal = str(path) + (os.sep if is_dir else "")
-                display = self._display_path(literal)
-                if is_dir:
-                    description = "directory"
-                elif command == "/cookie" and path.suffix.lower() == ".json":
-                    description = "JSON cookie file"
-                elif command == "/import":
-                    description = "URL text file"
-                else:
-                    description = "file"
-                insertion = f"{command} {shlex.quote(literal)}"
-                entries.append((display, description, insertion))
-            return entries
+            if command in PATH_COMMANDS:
+                suggestions = path_suggestions(
+                    argument,
+                    directories_only=command == "/output",
+                    limit=100,
+                )
+                entries: list[tuple[str, str, str]] = []
+                for path in suggestions:
+                    is_dir = path.is_dir()
+                    literal = str(path) + (os.sep if is_dir else "")
+                    display = self._display_path(literal)
+                    if is_dir:
+                        description = "directory"
+                    elif command == "/cookie" and path.suffix.lower() == ".json":
+                        description = "JSON cookie file"
+                    elif command == "/import":
+                        description = "URL text file"
+                    else:
+                        description = "file"
+                    insertion = f"{command} {shlex.quote(literal)}"
+                    entries.append((display, description, insertion))
+                return entries
+            if command in CHOICE_COMMANDS:
+                return self._choice_palette_entries(command, argument)
+            return []
+        if value in CHOICE_COMMANDS:
+            return self._choice_palette_entries(value, "")
         if value.startswith("/"):
             return [
                 (
@@ -408,6 +787,20 @@ class DlerTUI:
             ]
         return []
 
+    def _choice_palette_entries(
+        self,
+        command: str,
+        argument: str,
+    ) -> list[tuple[str, str, str]]:
+        prefix = argument.strip().lower()
+        if command in CHOICE_COMMANDS:
+            return [
+                (name, spec.description, f"{command} {name}")
+                for name, spec in MODES.items()
+                if name.startswith(prefix)
+            ]
+        return []
+
     def _display_path(self, value: str) -> str:
         home = str(Path.home())
         return "~" + value[len(home) :] if value.startswith(home + os.sep) else value
@@ -420,12 +813,20 @@ class DlerTUI:
         entries = self._palette_entries()
         if not entries:
             return False
+        current = self.composer.strip()
+        if (
+            execute_exact
+            and current in (set(SLASH_COMMANDS) | HIDDEN_COMMANDS)
+            and not self.palette_navigated
+        ):
+            return False
         self.palette_index = min(self.palette_index, len(entries) - 1)
         _, _, insertion = entries[self.palette_index]
-        current = self.composer.strip()
         command, _, argument = current.partition(" ")
-        is_path_palette = " " in current and command in PATH_COMMANDS
-        if execute_exact and is_path_palette and not self.palette_navigated:
+        is_list_palette = " " in current and command in (
+            PATH_COMMANDS | CHOICE_COMMANDS
+        )
+        if execute_exact and is_list_palette and not self.palette_navigated:
             return False
         if current == insertion:
             return not execute_exact
@@ -439,7 +840,11 @@ class DlerTUI:
         if not value.startswith("/"):
             return
         if " " not in value:
-            matches = [name for name in SLASH_COMMANDS if name.startswith(value)]
+            matches = [
+                name
+                for name in SLASH_COMMANDS
+                if name.startswith(value)
+            ]
             if len(matches) == 1:
                 self.composer = matches[0] + " "
                 self.composer_cursor = len(self.composer)
@@ -463,14 +868,18 @@ class DlerTUI:
         self.composer = ""
         self.composer_cursor = 0
         self.history_index = len(self.history)
+        self._reset_palette()
         if not value:
+            return
+        if value == "?":
+            self.help_visible = True
             return
         if not self.history or self.history[-1] != value:
             self.history.append(value)
         self.history_index = len(self.history)
 
         lower = value.lower()
-        if lower == "!c":
+        if lower in {"!c", "!cookie"}:
             self._log(value, "command")
             self._open_cookie_editor()
             return
@@ -521,43 +930,21 @@ class DlerTUI:
                 self._import_url_file(Path(argument).expanduser())
             else:
                 self._log("Usage: /import FILE", "warning")
-        elif command in {"/video", "/audio"}:
-            source = argument or self.url
-            if not source:
-                self._log("Load a URL or pass one to the command", "warning")
-            else:
-                self._start_download(
-                    source,
-                    kind="audio" if command == "/audio" else "video",
-                    fetch_metadata=False,
-                )
-        elif command == "/play":
-            self.url = argument or self.url
-            self._play(self.url)
-        elif command == "/start":
-            count = self.manager.start_all()
-            self._log(f"Started {count} pending download(s)")
+        elif command in {"/quality", "/mode"}:
+            self._configure_quality(argument)
+        elif command == "/queue":
+            self._set_focus("queue" if self.focus != "queue" else "composer")
         elif command == "/clear":
             removed = self.manager.clear_finished()
-            self._log(f"Cleared {removed} finished download(s)")
-        elif command in {"/cancel", "/retry"}:
-            task = self._task_from_argument(arguments)
-            if task is None:
-                self._log("No matching queue item", "warning")
-            elif command == "/cancel":
-                self.manager.cancel(str(task["id"]))
-                self._log(f"Cancelling {task['title']}")
+            self.selected = max(0, min(self.selected, len(self.manager.snapshot()) - 1))
+            if removed:
+                self._log(f"Cleared {removed} finished download(s)")
             else:
-                self.manager.retry(str(task["id"]))
-                self._log(f"Retrying {task['title']}")
-        elif command == "/select":
-            self._select_task(argument)
-        elif command == "/setup":
-            self._open_setup_editor()
+                self._log("No finished downloads to clear")
         elif command == "/doctor":
             self._show_doctor()
-        elif command == "/status":
-            self._show_status()
+        elif command == "/log":
+            self.log_visible = True
         elif command in {"/help", "/h"}:
             self.help_visible = True
         elif command in {"/quit", "/q"}:
@@ -565,11 +952,32 @@ class DlerTUI:
         else:
             self._log(f"Unknown command: {command}", "error")
 
+    def _configure_quality(self, argument: str) -> None:
+        if not argument:
+            current = MODES.get(self.download_mode, MODES[DEFAULT_MODE])
+            options = ", ".join(MODES)
+            self._log(
+                f"Quality: {current.label} ({self.download_mode}) "
+                f"· options: {options}"
+            )
+            return
+        requested = argument.strip().lower()
+        mode = QUALITY_ALIASES.get(requested, requested)
+        try:
+            resolve_mode(mode, self.url or "https://example.com/v.mp4")
+        except DlerError as error:
+            self._log(str(error), "error")
+            return
+        self.download_mode = mode
+        save_config({"mode": mode})
+        self._log(f"Quality: {MODES[mode].label} ({mode})", "success")
+
     def _start_download(
         self,
         source: str,
         *,
-        kind: str | None = None,
+        mode_name: str | None = None,
+        title: str = "",
         fetch_metadata: bool = True,
     ) -> None:
         try:
@@ -579,12 +987,24 @@ class DlerTUI:
             return
         usable_cookie = self._usable_cookie()
         self.manager.set_cookie(usable_cookie)
-        selected_kind = kind or guess_download_kind(url)
-        self.manager.download(url, url, selected_kind)
+        spec = resolve_mode(mode_name or self.download_mode, url)
+        self.manager.download(
+            url,
+            title or url,
+            kind=spec.kind,
+            format_selector=spec.format_selector,
+            audio_quality=spec.audio_quality,
+        )
         self.url = url
-        self.info = None
+        self.context_url = url
+        self.context_urls = {url}
+        self.context_seen_tasks = True
+        self.mode = "main"
+        self.focus = "composer"
+        self.composer = ""
+        self.composer_cursor = 0
         self.selected = max(0, len(self.manager.snapshot()) - 1)
-        self._log(f"Started {selected_kind} download: {url}", "success")
+        self._log(f"Started {spec.label} download: {url}", "success")
         if fetch_metadata:
             self._start_fetch(url, usable_cookie)
 
@@ -595,32 +1015,49 @@ class DlerTUI:
             prepare_cookie_file(self.cookie_path)
         except DlerError as error:
             self._log(
-                f"Cookie error: {error}. Continuing without cookies; "
-                "use /cookie PATH or !c to fix it.",
+                f"Cookie error: {error}. Continuing without the cookie file; "
+                "use /cookie PATH or !cookie to fix it.",
                 "warning",
             )
             return None
         return self.cookie_path
 
-    def _start_fetch(self, value: str, cookie_path: str | None) -> None:
-        if self.loading:
-            return
-        self.loading = True
-        self.fetch_url = value
+    def _cookie_label(self) -> str:
+        if self.cookie_path:
+            return self.cookie_path
+        if self.browser_cookie:
+            return f"auto · {self.browser_cookie} browser"
+        return "(none)"
 
+    def _log_cookie_source(self) -> None:
+        if self.cookie_path:
+            self._log(f"Cookie file active: {self.cookie_path}", "success")
+        elif self.browser_cookie:
+            self._log(f"Cookies: auto from {self.browser_cookie}", "success")
+        else:
+            self._log(
+                "No cookies: no supported default browser detected. "
+                "Use /cookie PATH or !cookie.",
+                "warning",
+            )
+
+    def _start_fetch(self, value: str, cookie_path: str | None) -> None:
         def worker() -> None:
             try:
                 info = fetch_info(
                     value,
                     cookie_path=cookie_path,
                     extra_ytdlp_args=self.extra_ytdlp_args,
+                    browser=None if cookie_path else self.browser_cookie,
                 )
             except DlerError as error:
-                self.events.put(("info", str(error)))
+                self.events.put(("metadata", (value, str(error))))
             except Exception as error:
-                self.events.put(("info", f"Unexpected metadata error: {error}"))
+                self.events.put(
+                    ("metadata", (value, f"Unexpected metadata error: {error}"))
+                )
             else:
-                self.events.put(("info", info))
+                self.events.put(("metadata", (value, info)))
 
         threading.Thread(target=worker, daemon=True, name="dler-info").start()
 
@@ -640,7 +1077,7 @@ class DlerTUI:
         self.cookie_path = None
         self.manager.set_cookie(None)
         save_config({"cookie": ""})
-        self._log("Cookie cleared")
+        self._log_cookie_source()
 
     def _configure_output(self, value: str) -> None:
         try:
@@ -654,21 +1091,68 @@ class DlerTUI:
         self._log(f"Download directory: {output}", "success")
 
     def _import_url_file(self, path: Path) -> None:
+        path = path.expanduser()
+        if path.is_dir():
+            self._log(
+                f"/import expects a URL list file, not a directory: {path}",
+                "error",
+            )
+            return
         try:
             urls = read_url_file(path)
         except DlerError as error:
             self._log(str(error), "error")
             return
-        self.manager.set_cookie(self._usable_cookie())
-        for url in urls:
-            self.manager.add(url, url, guess_download_kind(url))
+        cookie = self._usable_cookie()
+        self.manager.set_cookie(cookie)
+        normalized_urls = []
+        for source in urls:
+            url = normalize_url(source)
+            normalized_urls.append(url)
+            spec = resolve_mode(self.download_mode, url)
+            self.manager.add(
+                url,
+                url,
+                kind=spec.kind,
+                format_selector=spec.format_selector,
+                audio_quality=spec.audio_quality,
+            )
         self.manager.start_all()
-        self.url = urls[0]
+        resolved_path = path.resolve()
+        self.context_url = str(resolved_path)
+        self.context_urls = set(normalized_urls)
+        self.context_seen_tasks = True
+        self.url = normalized_urls[0]
         self.info = None
+        self._start_import_titles(normalized_urls, cookie)
         self._log(
             f"Imported {len(urls)} URL(s) from {path.name}; downloads started",
             "success",
         )
+
+    def _start_import_titles(
+        self,
+        urls: list[str],
+        cookie_path: str | None,
+    ) -> None:
+        def worker() -> None:
+            for url in urls:
+                try:
+                    info = fetch_info(
+                        url,
+                        cookie_path=cookie_path,
+                        extra_ytdlp_args=self.extra_ytdlp_args,
+                        browser=None if cookie_path else self.browser_cookie,
+                    )
+                except Exception:
+                    continue
+                self.events.put(("task_title", (url, info.title)))
+
+        threading.Thread(
+            target=worker,
+            daemon=True,
+            name="dler-import-info",
+        ).start()
 
     def _play(self, source: str) -> None:
         if not source:
@@ -687,7 +1171,8 @@ class DlerTUI:
                 self._log(str(error), "error")
                 return
             command.append(f"--ytdl-raw-options=cookies={prepared_cookie}")
-        command.append(source)
+        command.extend(["--force-window=yes", source])
+        self._log("Opening in mpv...")
         try:
             subprocess.Popen(
                 command,
@@ -703,6 +1188,20 @@ class DlerTUI:
 
     def _poll_tasks(self) -> None:
         tasks = self.manager.snapshot()
+        signature = tuple(
+            (
+                task["id"],
+                task["status"],
+                task["progress"],
+                task["speed"],
+                task["eta"],
+                task["error"],
+            )
+            for task in tasks
+        )
+        if signature != self._task_signature:
+            self._task_signature = signature
+            self._ui_dirty = True
         current_ids = set()
         for task in tasks:
             task_id = str(task["id"])
@@ -725,57 +1224,40 @@ class DlerTUI:
                             "permission",
                         )
                     ):
-                        error_text += " | Use /cookie PATH or !c to update the Cookie file."
+                        error_text += (
+                            " | Use /cookie PATH or !cookie to update the Cookie file."
+                        )
                     self._log(f"Download failed: {error_text}", "error")
             self.seen_statuses[task_id] = status
         for task_id in list(self.seen_statuses):
             if task_id not in current_ids:
                 self.seen_statuses.pop(task_id, None)
-
-    def _task_from_argument(self, arguments: list[str]) -> dict[str, Any] | None:
-        tasks = self.manager.snapshot()
-        if not tasks:
-            return None
-        if arguments:
-            value = arguments[0]
-            for task in tasks:
-                if str(task["id"]).startswith(value):
-                    return task
-            if value.isdigit():
-                index = int(value) - 1
-                if 0 <= index < len(tasks):
-                    return tasks[index]
-            return None
-        return tasks[min(self.selected, len(tasks) - 1)]
-
-    def _select_task(self, value: str) -> None:
-        tasks = self.manager.snapshot()
-        if not value.isdigit():
-            self._log("Usage: /select INDEX", "warning")
-            return
-        index = int(value) - 1
-        if 0 <= index < len(tasks):
-            self.selected = index
-            self._log(f"Selected {index + 1}: {tasks[index]['title']}")
-        else:
-            self._log("Queue index out of range", "warning")
+        if self.context_urls:
+            terminal_statuses = {"completed", "error", "cancelled"}
+            related = [
+                task for task in tasks if task["url"] in self.context_urls
+            ]
+            if related:
+                self.context_seen_tasks = True
+            unfinished = any(
+                task["status"] not in terminal_statuses for task in related
+            )
+            if self.context_seen_tasks and not unfinished:
+                self.context_url = ""
+                self.context_urls.clear()
+                self.context_seen_tasks = False
+                self._ui_dirty = True
 
     def _show_doctor(self) -> None:
         checks = doctor_checks(
             output_dir=self.output_dir,
             cookie_path=self.cookie_path,
+            browser_cookie=self.browser_cookie,
         )
         for check in checks:
             style = "success" if check["ok"] else "error"
             suffix = f" ({check['hint']})" if check["hint"] else ""
             self._log(f"{check['name']}: {check['value']}{suffix}", style)
-
-    def _show_status(self) -> None:
-        tasks = self.manager.snapshot()
-        self._log(
-            f"Queue {len(tasks)} · active {self.manager.active_count()} · "
-            f"cookie {self.cookie_path or 'none'} · output {self.output_dir}"
-        )
 
     def _request_quit(self) -> None:
         if self.manager.active_count() == 0:
@@ -822,7 +1304,30 @@ class DlerTUI:
         except OSError as error:
             self._log(f"Could not read yt-dlp setup: {error}", "error")
             return
+        content = self._sync_setup_editor_content(content)
         self._open_editor("setup", path, content, cookie_json=False)
+
+    def _sync_setup_editor_content(self, content: str) -> str:
+        begin = "# [dler settings:begin]"
+        end = "# [dler settings:end]"
+        lines = content.splitlines()
+        if begin in lines and end in lines:
+            start = lines.index(begin)
+            finish = lines.index(end, start)
+            lines = lines[:start] + lines[finish + 1 :]
+        quality = MODES.get(self.download_mode, MODES[DEFAULT_MODE])
+        settings = [
+            begin,
+            "# Active dler settings managed by /quality, /output, and /cookie.",
+            f"# Quality: {quality.label} ({self.download_mode})",
+            f"# Output: {self.output_dir}",
+            f"# Cookie: {self._cookie_label()}",
+            end,
+            "# Add extra yt-dlp arguments below. These lines are editable.",
+            "",
+        ]
+        body = "\n".join(lines).strip("\n")
+        return "\n".join(settings) + (body + "\n" if body else "")
 
     def _open_editor(
         self,
@@ -843,7 +1348,7 @@ class DlerTUI:
         self.editor_exit_armed = False
         self.editor_cookie_json = cookie_json
         self.editor_status = (
-            f"Cookie editor · {path}"
+            f"Cookie editor · {path} · active source: {self._cookie_label()}"
             if kind == "cookie"
             else f"yt-dlp setup · {path}"
         )
@@ -1070,247 +1575,446 @@ class DlerTUI:
             self.messages.append((normalized, style))
 
     def _render(self) -> None:
+        self._sync_terminal_size()
         height, width = self.screen.getmaxyx()
-        self.screen.erase()
-        if height < 24 or width < 70:
-            self._add(
-                0,
-                0,
-                "Terminal is too small. Resize to at least 70x24.",
-                "warning",
-            )
+        if (height, width) != self._screen_size:
+            self._screen_size = (height, width)
+            self._ui_dirty = True
+            try:
+                self.screen.clear()
+            except curses.error:
+                pass
+        left, column_width = content_bounds(width)
+        self._origin_x = left
+        self._content_width = column_width
+        spinner = int(time.monotonic() * 4) % 4
+        if spinner != self._spinner_value:
+            self._spinner_value = spinner
+            self.spinner_index = spinner
+            if self.manager.active_count():
+                self._ui_dirty = True
+        if self._ui_dirty:
+            self.screen.erase()
+            if height < MIN_UI_HEIGHT or width < MIN_UI_WIDTH:
+                self._add(
+                    0,
+                    0,
+                    fit_text(
+                        f"Terminal is too small. Resize to at least "
+                        f"{MIN_UI_WIDTH}x{MIN_UI_HEIGHT}.",
+                        column_width,
+                    ),
+                    "warning",
+                )
+            else:
+                if self.mode == "editor":
+                    self._draw_editor(height, column_width)
+                else:
+                    self._draw_main(height, column_width)
+                    if self._palette_entries():
+                        self._draw_palette(height, column_width)
+                if self.help_visible:
+                    self._draw_help(height, column_width)
+                if self.log_visible:
+                    self._draw_log(height, column_width)
+                self._position_cursor(height, column_width)
+            self._ui_dirty = False
             self.screen.refresh()
+
+    def _sync_terminal_size(self) -> None:
+        """Keep curses geometry in sync when the terminal is resized."""
+        try:
+            actual = os.get_terminal_size(sys.stdout.fileno())
+            current = self.screen.getmaxyx()
+        except (OSError, ValueError, curses.error):
             return
-        self.spinner_index = int(time.monotonic() * 4) % 4
-        if self.mode == "editor":
-            self._draw_editor(height, width)
-        else:
-            self._draw_main(height, width)
-            if self._palette_entries():
-                self._draw_palette(height, width)
-        if self.help_visible:
-            self._draw_help(height, width)
-        self._position_cursor(height, width)
-        self.screen.refresh()
+        target = (actual.lines, actual.columns)
+        if target == current or min(target) <= 0:
+            return
+        try:
+            if hasattr(curses, "resizeterm"):
+                curses.resizeterm(*target)
+            else:
+                curses.resize_term(*target)
+        except curses.error:
+            return
+        self._ui_dirty = True
 
     def _draw_main(self, height: int, width: int) -> None:
-        self._draw_header(width, "MAIN")
+        tasks = self.manager.snapshot()
+        self._draw_header(width)
+        self._draw_rule(1, width)
         self._draw_context(width)
-        self._draw_info(6, width)
-        self._draw_status(9, 15, width)
-        queue_bottom = height - 5
-        self._draw_queue(17, queue_bottom, width)
+        self._draw_rule(5, width)
+        content_top = 7
+        content_bottom = height - 7
+        if self.focus == "queue":
+            self._draw_queue(content_top, content_bottom, width, queue_mode=True)
+        elif tasks:
+            self._draw_queue(content_top, content_bottom, width, queue_mode=False)
+        else:
+            self._draw_empty_queue(content_top, content_bottom, width)
+        self._draw_rule(height - 7, width)
+        self._draw_status(height - 6, width)
         self._draw_composer(height, width)
+        self._draw_footer(height - 1, width)
 
-    def _draw_header(self, width: int, mode: str) -> None:
-        title = f" dler {__version__} "
+    def _draw_header(self, width: int) -> None:
+        title = f"dler {__version__}"
         active = self.manager.active_count()
-        state = f" [{mode}] " + (f"{active} active " if active else "idle ")
-        self._fill_row(0, width, "surface")
-        self._add(0, 0, title, "surface_accent", bold=True)
-        self._add(0, max(0, width - len(state)), state, "muted")
+        if active:
+            state = f"{active} active"
+        else:
+            state = "idle"
+        suffix = "  [QUEUE]" if self.focus == "queue" else ""
+        right = f"● {state}{suffix}"
+        self._add(0, 2, title, "text", bold=True)
+        self._add(
+            0,
+            max(2, width - display_width(right) - 2),
+            right,
+            "dim",
+        )
+
+    def _draw_rule(self, y: int, width: int) -> None:
+        self._add(y, 0, "─" * width, "rule")
 
     def _draw_context(self, width: int) -> None:
-        for y in (2, 3, 4):
-            self._fill_row(y, width, "surface")
-        self._add(2, 1, " URL ", "chip_url", bold=True)
+        label_x = 2
+        value_x = 13
+        value_width = max(1, width - value_x - 2)
+        self._add(2, label_x, "URL", "dim")
+        context_url = self.context_url
+        if context_url.startswith(("http://", "https://")):
+            url_value = shorten_url(context_url, value_width)
+        elif context_url:
+            url_value = self._display_path(context_url)
+        else:
+            url_value = "(none)"
         self._add(
             2,
-            8,
-            shorten_url(self.url, max(28, width - 10)) if self.url else "(none)",
-            "surface" if self.url else "muted",
+            value_x,
+            fit_text(
+                url_value,
+                value_width,
+            ),
+            "text" if context_url else "dim",
         )
-        self._add(3, 1, " Cookie ", "chip_action", bold=True)
+        self._add(3, label_x, "Cookie", "dim")
+        cookie = self._display_path(self._cookie_label())
+        cookie_width = max(1, value_width - 2)
+        cookie_text = fit_text(cookie, cookie_width)
         self._add(
             3,
-            10,
-            self.cookie_path or "(none)",
-            "surface" if self.cookie_path else "muted",
+            value_x,
+            cookie_text,
+            "text" if self.cookie_path or self.browser_cookie else "dim",
         )
-        self._add(4, 1, " Output ", "chip_command", bold=True)
-        self._add(4, 10, str(self.output_dir), "surface")
-
-    def _draw_info(self, y: int, width: int) -> None:
-        if self.loading:
-            spinner = "|/-\\"[self.spinner_index]
-            self._add(y, 0, f"{spinner} Reading metadata...", "warning")
-            return
-        if not self.info:
-            self._add(y, 0, "No metadata loaded", "dim")
-            return
-        self._add(y, 0, self.info.title, "text", bold=True)
-        details = []
-        for value in (
-            self.info.uploader,
-            self.info.duration,
-            f"{self.info.format_count} formats" if self.info.format_count else "",
-            self.info.extractor,
-        ):
-            if value and value not in details:
-                details.append(value)
-        self._add(y + 1, 0, "  ·  ".join(details) or "Metadata loaded", "dim")
-
-    def _draw_status(self, top: int, bottom: int, width: int) -> None:
-        self._fill_row(top - 1, width, "surface")
-        self._add(top - 1, 1, " STATUS ", "chip_command", bold=True)
-        available = max(1, bottom - top + 1)
-        lines: list[tuple[str, str]] = []
-        for message, style in reversed(self.messages):
-            wrapped = textwrap.wrap(message, width=max(10, width - 4)) or [""]
-            for part in wrapped:
-                lines.append((part, style))
-                if len(lines) >= available:
-                    break
-            if len(lines) >= available:
-                break
-        for index in range(available):
-            if index < len(lines):
-                text, style = lines[index]
-                marker = {
-                    "error": "✕",
-                    "warning": "!",
-                    "success": "✓",
-                    "command": "›",
-                }.get(style, "•")
-                self._add(top + index, 1, marker, style, bold=True)
-                self._add(top + index, 3, text[: width - 3], style)
-
-    def _draw_queue(self, top: int, bottom: int, width: int) -> None:
-        tasks = self.manager.snapshot()
-        self.selected = max(0, min(self.selected, max(0, len(tasks) - 1)))
-        self._fill_row(top - 1, width, "surface")
+        if self.cookie_path or self.browser_cookie:
+            marker_x = value_x + display_width(cookie_text) + 1
+            if marker_x < width - 2:
+                self._add(3, marker_x, "✓", "success")
+        self._add(4, label_x, "Output", "dim")
         self._add(
-            top - 1,
-            1,
-            f" DOWNLOADS  {len(tasks)} total  {self.manager.active_count()} active  "
-            f"selected {self.selected + 1 if tasks else 0}",
-            "chip_url",
-            bold=True,
+            4,
+            value_x,
+            fit_text(self._display_path(str(self.output_dir)), value_width),
+            "text",
         )
+
+    def _draw_status(self, y: int, width: int) -> None:
+        if not self.messages:
+            return
+        message, style = self.messages[-1]
+        marker = {
+            "error": "✕",
+            "success": "✓",
+            "warning": "!",
+            "command": "›",
+        }.get(style, "•")
+        marker_style = (
+            "error"
+            if style == "error"
+            else "success"
+            if style == "success"
+            else "dim"
+        )
+        self._add(y, 2, marker, marker_style)
+        self._add(
+            y,
+            4,
+            fit_text(message, max(1, width - 6)),
+            "error" if style == "error" else "text",
+        )
+
+    def _draw_queue(
+        self,
+        top: int,
+        bottom: int,
+        width: int,
+        *,
+        queue_mode: bool,
+    ) -> None:
+        tasks = self.manager.snapshot()
         if not tasks:
             self._draw_empty_queue(top, bottom, width)
             return
-
-        visible_count = max(1, (bottom - top - 1) // 2)
-        start = max(
-            0,
-            min(
-                self.selected - visible_count + 1,
-                len(tasks) - visible_count,
-            ),
+        self.selected = max(0, min(self.selected, len(tasks) - 1))
+        body_top = top + 2
+        visible_count = max(1, (bottom - body_top) // 2)
+        start, self.selected = queue_window(
+            tasks,
+            self.selected,
+            visible_count,
+            self.queue_follow,
         )
+
+        header = "QUEUE" if queue_mode else "DOWNLOADS"
+        self._add(top, 2, header, "text", bold=True)
+        stats = f"{len(tasks)} total · {self.manager.active_count()} active"
+        if queue_mode:
+            stats += f" · selected {self.selected + 1}"
+        hidden_above = start
+        hidden_below = len(tasks) - (start + len(tasks[start : start + visible_count]))
+        if hidden_above:
+            stats += f" · ↑{hidden_above}"
+        if hidden_below:
+            stats += f" · ↓{hidden_below}"
+        self._add(
+            top,
+            max(2, width - display_width(stats) - 2),
+            stats,
+            "dim",
+        )
+        if queue_mode:
+            self._draw_queue_keys(top + 1, width)
+        # TODO: Per-row dynamic key hints are intentionally undecided.
         for index, task in enumerate(tasks[start : start + visible_count]):
             absolute = start + index
-            row = top + index * 2
+            row = body_top + index * 2
+            if row + 1 >= bottom:
+                break
             status = str(task["status"])
             progress = float(task["progress"])
-            bar_width = max(5, min(16, width // 7))
-            prefix = ">" if absolute == self.selected else " "
-            title_width = max(8, width - bar_width - 13)
+            selected = queue_row_selected(queue_mode, absolute, self.selected)
+            selected_bg = "selection_queue" if queue_mode else "selection"
+            selected_dim = (
+                "selection_queue_dim" if queue_mode else "selection_dim"
+            )
+            selected_error = (
+                "error_queue_selection" if queue_mode else "error_selection"
+            )
+            selected_success = (
+                "success_queue_selection" if queue_mode else "success_selection"
+            )
+            selected_todo = (
+                "progress_todo_queue" if queue_mode else "progress_todo_selection"
+            )
+            selected_accent = (
+                "selection_queue_accent" if queue_mode else "selection_accent"
+            )
+            if selected:
+                self._fill_row(row, width, selected_bg)
+                self._fill_row(row + 1, width, selected_bg)
+                self._add(row, 0, "▌", selected_accent)
+                self._add(row + 1, 0, "▌", selected_accent)
+            if status == "completed":
+                marker, marker_style = "✓", "success"
+            elif status == "error":
+                marker, marker_style = "✕", "error"
+            elif status == "paused":
+                marker, marker_style = "Ⅱ", "dim"
+            elif status in {"starting", "downloading"}:
+                marker, marker_style = "↓", "dim"
+            else:
+                marker, marker_style = "○", "dim"
+            if selected:
+                if marker_style == "success":
+                    marker_style = selected_success
+                elif marker_style == "error":
+                    marker_style = selected_error
+                else:
+                    marker_style = selected_dim
+            self._add(row, 2, marker, marker_style)
+            if status == "downloading":
+                suffix = f"{progress:3.0f}%"
+            elif status == "completed":
+                suffix = "done"
+            elif status == "error":
+                suffix = "failed"
+            elif status == "paused":
+                suffix = "paused"
+            else:
+                suffix = "queued"
+            suffix_x = max(8, width - display_width(suffix) - 2)
+            title_width = max(1, suffix_x - 5)
             raw_title = str(task["title"])
             displayed_title = (
                 shorten_url(raw_title, max(24, title_width))
                 if raw_title.startswith(("http://", "https://"))
                 else raw_title
             )
-            title = displayed_title[:title_width]
-            if status == "error":
-                style = "error"
-            elif status == "completed":
-                style = "success"
-            elif status == "downloading":
-                style = "accent"
-            else:
-                style = "warning"
+            title = fit_text(displayed_title, title_width)
             self._add(
                 row,
-                0,
-                f"{prefix} [{progress_bar(progress, bar_width)}] "
-                f"{progress:5.1f}%  {title}",
-                "selection" if absolute == self.selected else style,
+                4,
+                title,
+                selected_bg if selected else "text",
+            )
+            self._add(
+                row,
+                suffix_x,
+                suffix,
+                selected_dim if selected else "dim",
+            )
+            bar_width = max(12, min(38, width // 2 - 8))
+            self._draw_progress(
+                row + 1,
+                4,
+                bar_width,
+                progress,
+                selected=selected,
+                queue_mode=queue_mode,
             )
             if status == "downloading":
                 detail = (
-                    f"  downloading  {task['speed'] or ''}  "
-                    f"ETA {task['eta'] or '--'}"
+                    f"{task['speed'] or '--'} · ETA {task['eta'] or '--'}"
+                    " · size --"
                 )
+                detail_style = selected_dim if selected else "dim"
             elif status == "error":
-                detail = f"  error: {task['error']}"
+                detail = str(task["error"] or "download failed")
+                detail_style = selected_error if selected else "error"
             elif status == "completed":
-                detail = "  completed"
+                detail = "completed · size --"
+                detail_style = selected_dim if selected else "dim"
+            elif status == "paused":
+                detail = "paused"
+                detail_style = selected_dim if selected else "dim"
             else:
-                detail = f"  {status} ({task['kind']})"
+                detail = "waiting"
+                detail_style = selected_dim if selected else "dim"
             self._add(
                 row + 1,
-                0,
-                detail[:width],
-                (
-                    "error"
-                    if status == "error"
-                    else "success"
-                    if status == "completed"
-                    else "accent"
-                    if status == "downloading"
-                    else "dim"
-                ),
+                4 + bar_width + 2,
+                fit_text(detail, max(1, width - bar_width - 8)),
+                detail_style,
             )
 
     def _draw_empty_queue(self, top: int, bottom: int, width: int) -> None:
-        available = max(1, bottom - top)
-        box_width = min(width - 4, 78)
-        box_height = min(8, available)
-        left = max(1, (width - box_width) // 2)
-        card_top = top + max(0, (available - box_height) // 2)
-        if box_height < 4:
-            self._add(top, 2, "No downloads yet", "muted")
-            return
-
-        for row in range(box_height):
-            self._add(card_top + row, left, " " * box_width, "text")
+        self._add(top, 2, "DOWNLOADS", "text", bold=True)
+        stats = "0 total · 0 active"
         self._add(
-            card_top,
-            left,
-            "╭" + "─" * (box_width - 2) + "╮",
-            "muted",
+            top,
+            max(2, width - display_width(stats) - 2),
+            stats,
+            "dim",
         )
-        for row in range(1, box_height - 1):
-            self._add(card_top + row, left, "│", "header")
-            self._add(card_top + row, left + 1, " " * (box_width - 2), "surface")
-            self._add(card_top + row, left + box_width - 1, "│", "header")
+        available = max(1, bottom - top - 2)
+        title = "No downloads yet"
+        hint = "Paste a URL and press Enter"
+        first_row = top + 2 + max(0, (available - 8) // 2)
         self._add(
-            card_top + box_height - 1,
-            left,
-            "╰" + "─" * (box_width - 2) + "╯",
-            "muted",
+            first_row,
+            max(1, (width - display_width(title)) // 2),
+            title,
+            "text",
+            bold=True,
         )
-
-        center_left = left + max(2, (box_width - 34) // 2)
-        self._add(card_top + 1, center_left, "No downloads yet", "surface_accent", bold=True)
         self._add(
-            card_top + 2,
-            center_left,
-            "Type a URL and press Enter",
+            first_row + 1,
+            max(1, (width - display_width(hint)) // 2),
+            hint,
             "muted",
         )
         commands = [
+            ("/quality", "set download quality"),
             ("/import FILE", "import multiple URLs"),
             ("/output PATH", "change output directory"),
+            ("/cookie", "set cookie file path or clear"),
             ("!setup", "configure yt-dlp"),
         ]
         for index, (command, description) in enumerate(commands):
-            row = card_top + 3 + index
-            if row >= card_top + box_height - 1:
+            row = first_row + 3 + index
+            if row >= bottom:
                 break
-            self._add(row, left + 3, f"{command:<14}", "surface_accent", bold=True)
-            self._add(row, left + 18, description, "surface")
+            command_width = 16
+            group_width = command_width + 31
+            left = max(1, (width - group_width) // 2)
+            self._add(
+                row,
+                left,
+                f"{command:<{command_width}}",
+                "surface_accent",
+                bold=True,
+            )
+            self._add(
+                row,
+                left + command_width,
+                fit_text(description, max(1, width - left - command_width - 1)),
+                "text",
+            )
+
+    def _draw_progress(
+        self,
+        y: int,
+        x: int,
+        width: int,
+        progress: float,
+        *,
+        selected: bool = False,
+        queue_mode: bool = False,
+    ) -> None:
+        done, todo = progress_segments(progress, width)
+        if selected:
+            accent_style = (
+                "selection_queue_accent" if queue_mode else "selection_accent"
+            )
+            todo_style = (
+                "progress_todo_queue" if queue_mode else "progress_todo_selection"
+            )
+        else:
+            accent_style = "accent"
+            todo_style = "progress_todo"
+        self._add(y, x, done, accent_style)
+        self._add(y, x + display_width(done), todo, todo_style)
+
+    def _draw_queue_keys(self, y: int, width: int) -> None:
+        entries = (
+            ("↑↓", "select"),
+            ("p", "play"),
+            ("s", "stop"),
+            ("d", "delete"),
+            ("r", "retry"),
+            ("Esc", "back"),
+        )
+        x = 2
+        for key, label in entries:
+            if x >= width - 2:
+                break
+            key_style = "accent" if len(key) == 1 and key.isalpha() else "text"
+            self._add(y, x, key, key_style)
+            x += display_width(key) + 1
+            self._add(y, x, label, "dim")
+            x += display_width(label) + 3
 
     def _draw_composer(self, height: int, width: int) -> None:
         top = height - 4
         box_width = max(4, width - 1)
+        focused = self.focus == "composer"
+        border_style = "accent" if focused else "dim"
         top_border = "╭" + "─" * (box_width - 2) + "╮"
         bottom_border = "╰" + "─" * (box_width - 2) + "╯"
-        self._add(top, 0, top_border, "muted")
+        self._add(top, 0, top_border, border_style)
         value = self.composer
+        self._fill_row(top + 1, width, "background")
+        self._add(top + 1, 0, "│", border_style)
+        if self.focus == "queue":
+            text = "Queue mode · Esc to go back and type a URL"
+            self._add(top + 1, 3, fit_text(text, width - 6), "dim")
+            self._add(top + 1, width - 2, "│", border_style)
+            self._add(top + 2, 0, bottom_border, border_style)
+            return
         label = (
             "COMMAND"
             if value.startswith("/")
@@ -1319,131 +2023,173 @@ class DlerTUI:
             else "URL"
         )
         prefix = f"> [{label}] "
-        inner_width = width - 4
-        text = prefix + value
-        if len(text) > inner_width:
-            text = text[-inner_width:]
-        self._fill_row(top + 1, width, "surface")
-        self._add(top + 1, 0, "│", "muted")
-        self._add(top + 1, 2, ">", "surface_accent", bold=True)
-        self._add(top + 1, 3, " ", "surface")
-        chip_style = (
-            "chip_command"
-            if label == "COMMAND"
-            else "chip_action"
-            if label == "ACTION"
-            else "chip_url"
+        prefix_width = display_width(prefix)
+        available = max(1, width - prefix_width - 3)
+        visible, _ = self._view_around_cursor(
+            value, self.composer_cursor, available
         )
-        self._add(top + 1, 4, f"[{label}]", chip_style, bold=True)
-        self._add(top + 1, 4 + len(label) + 2, " ", "surface")
+        self._add(top + 1, 2, ">", "dim")
+        self._add(top + 1, 4, f"[{label}]", "dim")
+        display_value = visible
+        if not display_value:
+            display_value = fit_text(
+                "Paste a URL, or type / for commands",
+                available,
+            )
         self._add(
             top + 1,
-            2 + len(prefix),
-            value[-inner_width:] if len(value) > inner_width else value,
-            "surface_accent",
+            2 + prefix_width,
+            display_value,
+            "text" if value else "dim",
         )
-        self._add(top + 1, width - 2, "│", "muted")
-        self._add(top + 2, 0, bottom_border, "muted")
-        self._draw_environment_hint(height - 1, width)
+        self._add(top + 1, width - 2, "│", border_style)
+        self._add(top + 2, 0, bottom_border, border_style)
+
+    def _view_around_cursor(
+        self, text: str, cursor: int, width: int
+    ) -> tuple[str, int]:
+        cursor = max(0, min(cursor, len(text)))
+        if display_width(text) <= width:
+            return text, display_width(text[:cursor])
+        start = 0
+        while (
+            start < cursor
+            and display_width(text[start:cursor]) > max(0, width - 2)
+        ):
+            start += 1
+        leading = start > 0
+        budget = max(1, width - (1 if leading else 0))
+        visible_body = slice_cells(text[start:], budget)
+        trailing = start + len(visible_body) < len(text)
+        if trailing:
+            visible_body = slice_cells(
+                visible_body, max(0, budget - 1)
+            )
+        prefix = "…" if leading else ""
+        suffix = "…" if trailing else ""
+        view = prefix + visible_body + suffix
+        return view, display_width(prefix + text[start:cursor])
 
     def _draw_palette(self, height: int, width: int) -> None:
         entries = self._palette_entries()
         if not entries:
             return
         self.palette_index = min(self.palette_index, len(entries) - 1)
-        box_width = min(width - 2, 94)
-        available = max(3, height - 8)
-        visible = min(len(entries), available)
-        start = max(
-            0,
-            min(self.palette_index - visible + 1, len(entries) - visible),
+        box_width = max(28, width - 2)
+        bottom = height - 8
+        minimum_top = 7
+        available_rows = max(1, bottom - minimum_top - 1)
+        visible_cap = min(10, available_rows)
+        start, visible = palette_window(
+            len(entries),
+            self.palette_index,
+            visible_cap,
         )
         box_height = visible + 2
-        bottom = height - 5
-        top = max(2, bottom - box_height + 1)
-        for row in range(box_height):
-            self._add(top + row, 0, " " * width, "text")
+        top = max(minimum_top, bottom - box_height + 1)
         self._add(
             top,
             0,
             "╭" + "─" * (box_width - 2) + "╮",
-            "muted",
+            "dim",
         )
         command_prefix, _, _ = self.composer.strip().partition(" ")
         if command_prefix in PATH_COMMANDS:
             palette_title = " PATH · Tab/↑↓ select "
+        elif command_prefix in {"/mode", "/quality"}:
+            palette_title = " QUALITY · Tab/↑↓ select "
         elif self.composer.strip().startswith("!"):
             palette_title = " EDITORS · Enter select "
         else:
             palette_title = " COMMANDS · Enter select "
-        self._add(top, 2, palette_title, "header", bold=True)
+        self._add(top, 2, palette_title, "text", bold=True)
+        if len(entries) > visible:
+            position = f" {start + 1}-{start + visible}/{len(entries)} "
+            self._add(
+                top,
+                max(2, box_width - display_width(position) - 2),
+                position,
+                "dim",
+            )
+        description_x = min(32, max(19, width // 3))
         for row in range(visible):
             index = start + row
             display, description, _ = entries[index]
             selected = index == self.palette_index
-            row_style = "selection" if selected else "surface"
-            self._fill_row(top + 1 + row, width, "text")
+            row_style = "selection" if selected else "background"
             self._fill_row(top + 1 + row, box_width, row_style)
             self._add(
                 top + 1 + row,
                 0,
                 "│",
-                "muted",
+                "dim",
             )
+            if selected:
+                self._add(top + 1 + row, 0, "▌", "selection_accent")
             self._add(
                 top + 1 + row,
                 2,
-                display if len(display) <= 34 else "…" + display[-33:],
-                "surface_accent" if not selected else "selection",
+                fit_text(display, max(1, description_x - 3)),
+                (
+                    "selection_accent"
+                    if selected and display.startswith(("/", "!"))
+                    else "selection"
+                    if selected
+                    else "surface_accent"
+                    if display.startswith(("/", "!"))
+                    else "text"
+                ),
                 bold=True,
             )
             self._add(
                 top + 1 + row,
-                38,
-                description[: max(0, box_width - 40)],
-                "selection" if selected else "surface",
+                description_x,
+                fit_text(
+                    description,
+                    max(0, box_width - description_x - 2),
+                ),
+                "selection" if selected else "text",
             )
-            self._add(top + 1 + row, box_width - 1, "│", "muted")
+            self._add(top + 1 + row, box_width - 1, "│", "dim")
         self._add(
             top + box_height - 1,
             0,
             "╰" + "─" * (box_width - 2) + "╯",
-            "muted",
+            "dim",
         )
 
-    def _draw_environment_hint(self, y: int, width: int) -> None:
-        home = str(Path.home())
-        output = str(self.output_dir)
-        if output == home or output.startswith(home + os.sep):
-            output = "~" + output[len(home) :]
-        prefix = "out "
-        quality = "best video/audio"
-        separator = "   "
-        available = max(
-            1,
-            width - len(prefix) - len(separator) - len(quality) - 2,
+    def _draw_footer(self, y: int, width: int) -> None:
+        output = self._display_path(str(self.output_dir))
+        quality = (
+            "best video/audio"
+            if self.download_mode == DEFAULT_MODE
+            else MODES.get(self.download_mode, MODES[DEFAULT_MODE]).label
         )
-        if len(output) > available:
-            output = "…" + output[-(available - 1) :]
-        self._add(y, 1, prefix, "muted")
-        self._add(y, 1 + len(prefix), output, "info")
-        quality_x = 1 + len(prefix) + len(output)
-        self._add(y, quality_x, separator, "muted")
-        self._add(y, quality_x + len(separator), quality, "success")
+        left = f"out {output} · {quality}"
+        right = "/ commands · ? help · ^C quit"
+        right_width = display_width(right)
+        available = max(1, width - right_width - 4)
+        left = fit_text(left, available, tail=True)
+        self._add(y, 1, left, "dim")
+        self._add(y, max(2, width - right_width - 2), right, "dim")
 
     def _draw_editor(self, height: int, width: int) -> None:
         title = "COOKIE EDITOR" if self.editor_kind == "cookie" else "YT-DLP SETUP"
-        self._draw_header(width, title)
-        self._fill_row(2, width, "surface")
-        self._add(2, 1, "FILE ", "chip_url", bold=True)
-        self._add(2, 6, str(self.editor_path), "surface")
-        self._fill_row(3, width, "surface")
+        self._draw_header(width)
+        self._add(0, max(20, width // 2 - display_width(title) // 2), title, "text")
+        self._add(2, 1, "FILE", "dim")
+        self._add(
+            2, 9, fit_text(str(self.editor_path), max(1, width - 10)), "text"
+        )
         self._add(
             3,
             1,
-            "Ctrl+S save   Esc back   arrows move   Ctrl+V paste"
-            + ("   * unsaved" if self.editor_dirty else ""),
-            "warning" if self.editor_dirty else "muted",
+            fit_text(
+                "Ctrl+S save   Esc back   arrows move   Ctrl+V paste"
+                + ("   * unsaved" if self.editor_dirty else ""),
+                max(1, width - 2),
+            ),
+            "text" if self.editor_dirty else "dim",
         )
         body_top = 5
         body_bottom = height - 3
@@ -1459,30 +2205,32 @@ class DlerTUI:
                 break
             text = self.editor_lines[line_index]
             active = line_index == self.editor_row
-            if active:
-                self._fill_row(body_top + index, width, "surface")
+            line_width = max(1, width - number_width - 2)
+            visible_line, _ = self._view_around_cursor(
+                text,
+                self.editor_col if active else 0,
+                line_width,
+            )
             self._add(
                 body_top + index,
                 0,
                 f"{line_index + 1:>{number_width}} ",
-                "surface_accent" if active else "muted",
+                "text" if active else "dim",
             )
             self._add(
                 body_top + index,
                 number_width + 1,
-                text[: max(0, width - number_width - 2)],
-                "surface" if active else "text",
+                visible_line,
+                "text" if active else "dim",
             )
-        self._fill_row(height - 3, width, "surface")
-        self._fill_row(height - 2, width, "surface")
         self._add(
             height - 2,
             1,
-            self.editor_status[: width - 1],
+            fit_text(self.editor_status, max(1, width - 2)),
             (
                 "error"
                 if "failed" in self.editor_status.lower()
-                else "surface_accent"
+                else "dim"
             ),
         )
 
@@ -1497,10 +2245,20 @@ class DlerTUI:
                 self.editor_scroll = self.editor_row - body_height + 1
             number_width = max(3, len(str(len(self.editor_lines))))
             cursor_y = body_top + self.editor_row - self.editor_scroll
-            cursor_x = number_width + 1 + self.editor_col
+            line = self.editor_lines[self.editor_row]
+            line_width = max(1, width - number_width - 2)
+            _, cursor_cell = self._view_around_cursor(
+                line, self.editor_col, line_width
+            )
+            cursor_x = min(width - 2, number_width + 1 + cursor_cell)
             self._move_cursor(cursor_y, cursor_x, width)
             return
-
+        if self.focus == "queue" or self.help_visible or self.log_visible:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            return
         value = self.composer
         label = (
             "COMMAND"
@@ -1509,62 +2267,104 @@ class DlerTUI:
             if value.startswith("!")
             else "URL"
         )
-        prefix_length = len(f"> [{label}] ")
-        inner_width = width - 4
-        cursor_x = 2 + min(inner_width, prefix_length + self.composer_cursor)
+        prefix = f"> [{label}] "
+        prefix_width = display_width(prefix)
+        available = max(1, width - prefix_width - 3)
+        _, cursor_cell = self._view_around_cursor(
+            value,
+            self.composer_cursor,
+            available,
+        )
+        cursor_x = min(width - 2, 2 + prefix_width + cursor_cell)
         self._move_cursor(height - 3, cursor_x, width)
 
     def _draw_help(self, height: int, width: int) -> None:
         lines = [
             "dler command reference",
             "",
-            "Type a URL and press Enter: download it",
-            "!c: open Cookie editor     !setup: open yt-dlp setup editor",
+            "Paste a URL and press Enter to download",
+            "!cookie: Cookie editor   !setup: yt-dlp setup editor",
             "",
             *[
-                f"{name:<9} {description}"
+                f"{name:<12} {description}"
                 for name, description in SLASH_COMMANDS.items()
             ],
             "",
-            "Ctrl+Q quit   Up/Down history   Tab completes paths/commands",
+            "Tab: queue · ↑↓ select · p play · s stop · d delete · r retry",
+            "Ctrl+Q quit · Up/Down history · /log shows status history",
         ]
         box_width = min(width - 4, 84)
         box_height = min(height - 2, len(lines) + 2)
         left = max(1, (width - box_width) // 2)
         top = max(1, (height - box_height) // 2)
-        for row in range(box_height):
-            self._add(top + row, 0, " " * width, "text")
         self._add(
             top,
             left,
             "╭" + "─" * (box_width - 2) + "╮",
-            "header",
+            "dim",
         )
         for row in range(box_height):
             if row in {0, box_height - 1}:
                 continue
-            self._add(top + row, left, "│", "header")
-            self._add(top + row, left + 1, " " * (box_width - 2), "surface")
-            self._add(top + row, left + box_width - 1, "│", "header")
+            self._fill_row(top + row, width, "background")
+            self._add(top + row, left, "│", "dim")
+            self._add(top + row, left + 1, " " * (box_width - 2), "background")
+            self._add(top + row, left + box_width - 1, "│", "dim")
+        self._add(top, left + 2, " HELP · Esc close ", "text", bold=True)
         for index, line in enumerate(lines[: box_height - 2]):
             style = (
                 "surface_accent"
                 if line.startswith(("/", "!"))
-                else "warning"
+                else "text"
                 if line.startswith("Ctrl+")
-                else "surface"
+                else "text"
             )
             self._add(
                 top + 1 + index,
                 left + 2,
-                line[: box_width - 4],
+                fit_text(line, max(1, box_width - 4)),
                 style,
             )
         self._add(
             top + box_height - 1,
             left,
             "╰" + "─" * (box_width - 2) + "╯",
-            "header",
+            "dim",
+        )
+
+    def _draw_log(self, height: int, width: int) -> None:
+        box_width = min(width - 4, 94)
+        box_height = min(height - 4, 20)
+        left = max(1, (width - box_width) // 2)
+        top = max(1, (height - box_height) // 2)
+        self._add(top, left, "╭" + "─" * (box_width - 2) + "╮", "dim")
+        for row in range(1, box_height - 1):
+            self._fill_row(top + row, width, "background")
+            self._add(top + row, left, "│", "dim")
+            self._add(top + row, left + 1, " " * (box_width - 2), "background")
+            self._add(top + row, left + box_width - 1, "│", "dim")
+        self._add(top, left + 2, " LOG · Esc close ", "text", bold=True)
+        visible = box_height - 2
+        history = list(self.messages)[-visible:]
+        for index, (message, style) in enumerate(history):
+            marker = "✕" if style == "error" else "✓" if style == "success" else "·"
+            self._add(
+                top + 1 + index,
+                left + 2,
+                marker,
+                "error" if style == "error" else "success" if style == "success" else "dim",
+            )
+            self._add(
+                top + 1 + index,
+                left + 4,
+                fit_text(message, max(1, box_width - 6)),
+                "error" if style == "error" else "text",
+            )
+        self._add(
+            top + box_height - 1,
+            left,
+            "╰" + "─" * (box_width - 2) + "╯",
+            "dim",
         )
 
     def _fill_row(self, y: int, width: int, style: str) -> None:
@@ -1572,7 +2372,10 @@ class DlerTUI:
 
     def _move_cursor(self, y: int, x: int, width: int) -> None:
         try:
-            self.screen.move(y, min(width - 1, x))
+            terminal_height, terminal_width = self.screen.getmaxyx()
+            actual_x = self._origin_x + min(max(0, width - 1), max(0, x))
+            actual_x = min(terminal_width - 1, actual_x)
+            self.screen.move(min(terminal_height - 1, y), actual_x)
         except curses.error:
             pass
 
@@ -1586,12 +2389,24 @@ class DlerTUI:
         bold: bool = False,
         reverse: bool = False,
     ) -> None:
-        height, width = self.screen.getmaxyx()
-        if y < 0 or y >= height or x >= width:
+        height, terminal_width = self.screen.getmaxyx()
+        actual_x = self._origin_x + x
+        if (
+            y < 0
+            or y >= height
+            or x < 0
+            or x >= self._content_width
+            or actual_x >= terminal_width
+        ):
+            return
+        available_cells = min(
+            self._content_width - x,
+            terminal_width - actual_x - (1 if y == height - 1 else 0),
+        )
+        clipped = slice_cells(text, max(0, available_cells))
+        if not clipped:
             return
         attr = self.colors.get(style, 0)
-        if style == "dim":
-            attr |= curses.A_DIM
         if bold:
             attr |= curses.A_BOLD
         if reverse:
@@ -1599,13 +2414,51 @@ class DlerTUI:
         try:
             self.screen.addnstr(
                 y,
-                x,
-                text,
-                max(0, width - x - (1 if y == height - 1 else 0)),
+                actual_x,
+                clipped,
+                len(clipped),
                 attr,
             )
         except curses.error:
             pass
+
+
+def probe_terminal_background(timeout: float = 0.2) -> Rgb | None:
+    override = parse_hex_color(os.environ.get("DLER_TERMINAL_BACKGROUND"))
+    if override is not None:
+        return override
+    try:
+        input_fd = sys.stdin.fileno()
+        output_fd = sys.stdout.fileno()
+        original = termios.tcgetattr(input_fd)
+        probe = original.copy()
+        probe[3] &= ~(termios.ICANON | termios.ECHO)
+        probe[6][termios.VMIN] = 0
+        probe[6][termios.VTIME] = 0
+        termios.tcsetattr(input_fd, termios.TCSANOW, probe)
+    except (OSError, ValueError, termios.error):
+        return terminal_background()
+    data = bytearray()
+    try:
+        os.write(output_fd, b"\x1b]11;?\x07")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            wait = max(0.0, deadline - time.monotonic())
+            readable = select.select([input_fd], [], [], wait)[0]
+            if not readable:
+                break
+            chunk = os.read(input_fd, 4096)
+            if not chunk:
+                break
+            data.extend(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            termios.tcsetattr(input_fd, termios.TCSANOW, original)
+        except termios.error:
+            pass
+    return parse_osc_background(bytes(data)) or terminal_background()
 
 
 def run_tui(
@@ -1634,6 +2487,13 @@ def run_tui(
         )
         startup_messages.append(str(error))
     resolved_output = resolve_output_dir(str(output_dir) if output_dir else None, config)
+    detected_background = probe_terminal_background()
+    browser_cookie = None
+    if resolved_cookie is None:
+        try:
+            browser_cookie = detect_default_browser(config)
+        except Exception:
+            browser_cookie = None
 
     def main(screen: curses.window) -> int:
         interface = DlerTUI(
@@ -1641,6 +2501,8 @@ def run_tui(
             initial_url=initial_url,
             cookie_path=resolved_cookie,
             output_dir=resolved_output,
+            browser_cookie=browser_cookie,
+            terminal_background_rgb=detected_background,
             startup_messages=startup_messages,
         )
         return interface.run()

@@ -9,10 +9,16 @@ editors.
 
 - One persistent command composer on the main screen.
 - Bare URL input and `/url URL` both start a download.
-- Slash commands for Cookie, output path, URL files, playback, queue control,
+- Slash commands for Cookie, output path, URL files, playback, quality mode,
   diagnostics, and help.
-- `!c` opens a Cookie text editor.
+- Cookies are read automatically from the default browser
+  (`--cookies-from-browser`); a manual Cookie file remains optional.
+- `!c` / `!cookie` opens a Cookie text editor.
 - `!setup` opens a yt-dlp argument editor.
+- The queue is keyboard-driven: `Tab` focuses it, then `p` play, `s` stop,
+  `d` delete, `r` retry, `a` pause/resume all,
+  `Enter` start pending.
+- A centered 110-column UI layout on a fixed solid background.
 - Netscape Cookie files and browser-exported JSON cookies are supported.
 - Status, errors, and progress are shown outside the composer.
 - Stable `--json` CLI output for scripts and coding agents.
@@ -58,14 +64,13 @@ Its mode label changes automatically:
 - `[COMMAND]` after `/`.
 - `[ACTION]` after `!`.
 
-Below the composer, one compact line shows the download output directory and
-the default best video/audio quality. Status messages are color-coded
-independently: cyan for information, green for success, yellow for warnings,
-and red for errors.
+The footer shows the output directory and `best video/audio` on the left, with
+`/ commands · ? help · ^C quit` on the right. The status area shows only the
+latest message; full history is available through `/log`.
 
-Typing a URL and pressing `Enter` downloads it immediately. Errors and status
-messages appear in the separate `Status` section above the queue, never inside
-the composer.
+Typing a URL and pressing `Enter` starts downloading immediately using the
+quality already configured by `/quality`. Errors and status messages never
+appear inside the composer.
 
 Typing `/` or `!` opens a selectable command palette directly above the
 composer. Every row includes a command description. Use `Up` / `Down` to choose
@@ -78,14 +83,74 @@ accept a path suggestion, then `Enter` to execute the command.
 Use `Up` / `Down` for command history, `Tab` to complete commands and paths,
 `Ctrl+V` to paste, `Esc` to clear the composer, and `Ctrl+Q` to quit.
 
-A bare URL uses the best automatic quality: `bv*+ba/b` for video and
-`ba/b` plus MP3 quality `0` for audio URLs. If the configured Cookie cannot be
-read, dler continues the download without it and shows a Cookie-error message
-with instructions to use `/cookie PATH` or `!c`.
+### Download Modes
 
-The empty queue area shows concise starting actions. dler does not render audio
-or video previews, so importing a large URL list keeps the space focused on
-queue progress and configuration.
+`/quality` sets the persistent download quality for `/import` batches and new
+TUI downloads. The default is `video-best`:
+
+| Mode | Meaning |
+|------|---------|
+| `auto` | Guess per URL: best video, or MP3 for audio file links |
+| `video-best` | Best video + best audio (`bv*+ba/b`) |
+| `video-1080` | Up to 1080p |
+| `video-720` | Up to 720p |
+| `audio-best` | Best audio as MP3 quality 0 |
+| `audio-high` | MP3 quality 2 |
+
+The quality persists in the dler config and applies to new TUI downloads,
+`/import` batches, and CLI downloads that do not pass `--mode` or `--audio`.
+
+### Queue Keys
+
+`Tab` (or `/queue`) moves focus between the composer and the queue. While the
+queue is focused, the header shows `[QUEUE]` and the queue header lists the
+keys:
+
+| Key | Action |
+|-----|--------|
+| `↑` / `↓` or `k` / `j` | Move the selected item |
+| `p` | Play the selected item with mpv |
+| `s` | Stop the selected item |
+| `r` | Retry the selected item |
+| `a` | Pause all, or resume all when none remain pausable |
+| `d` | Delete the selected item |
+| `Enter` | Start all pending items |
+| `Esc` / `Tab` / `q` | Back to the composer |
+
+The queue follows the first active or paused item, so completed items in a
+100-item batch cannot hide current work. Pressing `↑` or `↓` switches to manual
+inspection; leaving the queue restores automatic following. `Space` and `a`
+remain available as compatibility keys for pausing.
+
+### Cookies
+
+dler reads cookies automatically from the default browser via yt-dlp's
+`--cookies-from-browser` (firefox, chrome, chromium, brave, edge, opera,
+vivaldi, whale). If a supported default browser cannot be detected, set
+`DLER_BROWSER_COOKIE`, or fall back to a cookie file with `/cookie PATH` or
+`!cookie`. A manual cookie file always wins over browser auto-detection.
+`dler doctor` and the startup log show which cookie source is active.
+
+If the configured Cookie file cannot be read, dler continues without it and
+shows a Cookie-error message with instructions to use `/cookie PATH` or
+`!cookie`.
+
+### Layout and Theme
+
+The TUI uses one centered column whose width is `min(terminal width, 110)`.
+Wide terminals get equal side margins; terminals narrower than 110 columns use
+the full width. Titles, URLs, paths, status text, the composer, and the hint bar
+are measured in terminal cells, so CJK text occupies two cells and long lines
+are clipped or wrapped inside the column.
+
+The TUI uses the terminal's own background and a fixed truecolor foreground
+palette. It queries the terminal with OSC 11 to choose a light or dark palette;
+`BACKGROUND`, `FOREGROUND`, and `COLORFGBG` are fallbacks. Set
+`DLER_TERMINAL_BACKGROUND` to override detection. Terminals without truecolor
+support use the nearest xterm-256 colors.
+
+The empty queue area shows concise starting actions. Pasted URLs are queued
+immediately, then their titles are filled from metadata in the background.
 
 Long URLs are displayed as `host/…/filename` in the context and status areas;
 the complete URL remains available to the downloader.
@@ -94,30 +159,29 @@ the complete URL remains available to the downloader.
 
 | Command | Action |
 |---------|--------|
-| `/url URL` | Start a video/audio download |
-| `/cookie PATH` | Set and validate a Cookie file |
-| `/cookie clear` | Remove the saved Cookie path |
+| `/url URL` | Download a URL using the configured quality |
+| `/cookie PATH` | Set and validate a Cookie file (overrides the browser) |
+| `/cookie clear` | Remove the saved Cookie path (browser auto resumes) |
 | `/output PATH` | Change the download directory |
 | `/import FILE` | Import a URL-list text file |
-| `/video [URL]` | Download as video |
-| `/audio [URL]` | Download as MP3 audio |
-| `/play [URL]` | Play with mpv |
-| `/start` | Start pending queue items |
-| `/clear` | Clear completed, failed, and cancelled items |
-| `/cancel [ID/INDEX]` | Cancel a queue item |
-| `/retry [ID/INDEX]` | Retry a queue item |
-| `/select INDEX` | Select a queue item |
-| `/setup` | Open the yt-dlp setup editor |
-| `/doctor` | Check dependencies and paths |
-| `/status` | Show queue and configuration status |
+| `/quality [NAME]` | Set download quality; defaults to best video/audio |
+| `/queue` | Focus the queue (same as `Tab`) |
+| `/clear` | Clear completed, failed, and cancelled downloads |
+| `/doctor` | Check dependencies, paths, and cookie source |
 | `/help` | Show the complete command reference |
 | `/quit` | Quit |
+
+The command panel contains the ten commands above. `/mode` is retained as a
+hidden compatibility command, and `/log` opens the status history. The yt-dlp
+editor is opened with `!setup`; it shows the active quality, output, and Cookie
+settings above the editable extra arguments.
 
 Use single quotes around paths or URLs containing spaces.
 
 ## Cookie Editor
 
-Enter `!c` in the composer to open the Cookie editor.
+Enter `!c` or `!cookie` in the composer to open the Cookie editor. The status
+bar shows which cookie source is active (manual file, browser auto, or none).
 
 - Cookie files can be Netscape `cookies.txt` files or JSON exports containing
   `domain`, `name`, `value`, `path`, `secure`, and related fields.
@@ -171,7 +235,8 @@ dler info "https://..." --json
 
 # Download directly.
 dler download "https://..." --out ~/Videos
-dler download "https://..." --audio --out ~/Music
+dler download "https://..." --mode audio-best --out ~/Music
+dler download "https://..." --mode video-1080 --out ~/Videos
 dler download --url-file ./examples/urls.txt --out ~/Videos
 dler download "https://..." --dry-run --json
 

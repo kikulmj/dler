@@ -10,8 +10,10 @@ from typing import Any, Sequence
 
 from . import __version__
 from .core import (
+    DEFAULT_MODE,
     DlerError,
     build_download_command,
+    detect_default_browser,
     doctor_checks,
     fetch_info,
     load_config,
@@ -19,6 +21,7 @@ from .core import (
     read_ytdlp_args,
     require_binary,
     resolve_cookie,
+    resolve_mode,
     resolve_output_dir,
     run_streaming,
 )
@@ -104,6 +107,12 @@ def build_parser(argv: Sequence[str]) -> DlerArgumentParser:
         help="UTF-8 text file with one URL per line.",
     )
     download.add_argument("--audio", action="store_true", help="Extract MP3 audio.")
+    download.add_argument(
+        "--mode",
+        default="",
+        help="Download mode: auto, video-best, video-1080, video-720, "
+        "audio-best, audio-high.",
+    )
     download.add_argument("--format", default="", help="yt-dlp format selector.")
     download.add_argument("--out", help="Download directory.")
     download.add_argument("--cookie", help="Netscape cookie file.")
@@ -178,6 +187,7 @@ def command_info(args: argparse.Namespace) -> int:
         args.url,
         cookie_path=cookie,
         extra_ytdlp_args=read_ytdlp_args(),
+        browser=None if cookie else detect_default_browser(config),
     )
     if args.json:
         emit_json(True, data={"media": media.to_dict()})
@@ -196,6 +206,7 @@ def command_info(args: argparse.Namespace) -> int:
 def command_download(args: argparse.Namespace) -> int:
     config = load_config()
     cookie = resolve_cookie(args.cookie, config)
+    browser = None if cookie else detect_default_browser(config)
     output_dir = resolve_output_dir(args.out, config)
     extra_args = read_ytdlp_args()
     urls = list(args.url)
@@ -205,18 +216,26 @@ def command_download(args: argparse.Namespace) -> int:
     if not urls:
         raise DlerError("Provide a URL or use --url-file", "invalid_arguments")
 
+    configured_mode = str(config.get("mode") or DEFAULT_MODE).strip().lower()
+    mode = (
+        "audio-best"
+        if args.audio
+        else (args.mode or configured_mode).strip().lower()
+    )
+    resolved_specs = {url: resolve_mode(mode, url) for url in urls}
     if args.dry_run:
         media = [
             fetch_info(
                 url,
                 cookie_path=cookie,
                 extra_ytdlp_args=extra_args,
+                browser=browser,
             )
             for url in urls
         ]
         data = {
             "dry_run": True,
-            "kind": "audio" if args.audio else "video",
+            "mode": mode,
             "output_dir": str(output_dir),
             "items": [item.to_dict() for item in media],
         }
@@ -231,12 +250,15 @@ def command_download(args: argparse.Namespace) -> int:
     results: list[dict[str, Any]] = []
     failed = False
     for url in urls:
+        spec = resolved_specs[url]
         command = build_download_command(
             url,
-            audio=args.audio,
+            audio=spec.audio,
             output_dir=output_dir,
-            format_selector=args.format,
+            format_selector=args.format or spec.format_selector,
+            audio_quality=spec.audio_quality,
             cookie_path=cookie,
+            browser=browser,
             extra_ytdlp_args=extra_args,
         )
         tail: deque[str] = deque(maxlen=30)
@@ -264,7 +286,7 @@ def command_download(args: argparse.Namespace) -> int:
             failed = True
 
     data = {
-        "kind": "audio" if args.audio else "video",
+        "mode": mode,
         "output_dir": str(output_dir),
         "items": results,
     }
@@ -341,7 +363,17 @@ def command_doctor(args: argparse.Namespace) -> int:
     except DlerError as error:
         output_error = str(error)
 
-    checks = doctor_checks(output_dir=output_dir, cookie_path=cookie)
+    browser: str | None = None
+    try:
+        browser = detect_default_browser(config)
+    except Exception:
+        browser = None
+
+    checks = doctor_checks(
+        output_dir=output_dir,
+        cookie_path=cookie,
+        browser_cookie=browser,
+    )
     checks.insert(
         0,
         {

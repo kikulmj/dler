@@ -12,6 +12,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 FAKE_YTDLP = """#!/bin/sh
+if [ -n "${DLER_TEST_ARGS_LOG:-}" ]; then
+  printf '%s\\n' "$*" >> "$DLER_TEST_ARGS_LOG"
+fi
 case " $* " in
   *" --version "*)
     printf '%s\\n' "fake-yt-dlp 1.0"
@@ -37,6 +40,7 @@ class CliTests(unittest.TestCase):
         self.env["PYTHONPATH"] = str(ROOT)
         self.env["PATH"] = f"{self.bin_dir}:{self.env.get('PATH', '')}"
         self.env["XDG_CONFIG_HOME"] = str(self.root / "config")
+        self.env["DLER_TEST_ARGS_LOG"] = str(self.root / "yt-dlp-args.log")
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -82,6 +86,7 @@ class CliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["data"]["dry_run"])
+        self.assertEqual(payload["data"]["mode"], "video-best")
         self.assertEqual(payload["data"]["items"][0]["title"], "CLI video")
 
     def test_download_url_file_json(self) -> None:
@@ -117,6 +122,43 @@ class CliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["data"]["items"][0]["ok"])
+
+    def test_download_uses_persisted_mode(self) -> None:
+        config_dir = self.root / "config" / "dler"
+        config_dir.mkdir(parents=True)
+        (config_dir / "config.json").write_text(
+            json.dumps({"mode": "audio-high"}),
+            encoding="utf-8",
+        )
+        result = self.run_cli(
+            "download",
+            "https://example.com/video",
+            "--json",
+            "--out",
+            str(self.root / "downloads"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.root / "yt-dlp-args.log").read_text(encoding="utf-8")
+        self.assertIn("--extract-audio", log)
+        self.assertIn("--audio-quality 2", log)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["data"]["mode"], "audio-high")
+
+    def test_download_dry_run_rejects_unknown_mode(self) -> None:
+        result = self.run_cli(
+            "download",
+            "https://example.com/video",
+            "--dry-run",
+            "--mode",
+            "nonsense",
+            "--json",
+            "--out",
+            str(self.root / "downloads"),
+        )
+        self.assertEqual(result.returncode, 2)
+        payload = json.loads(result.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "invalid_mode")
 
     def test_doctor_json(self) -> None:
         result = self.run_cli(
