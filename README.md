@@ -9,8 +9,9 @@ editors.
 
 - One persistent command composer on the main screen.
 - Bare URL input and `/url URL` both start a download.
-- Slash commands for Cookie, output path, URL files, playback, quality mode,
-  diagnostics, and help.
+- Use `/quality` to choose the video or audio quality before downloading;
+  Cookie, output path, URL files, playback, diagnostics, and help are also
+  available through slash commands.
 - Cookies are read automatically from the default browser
   (`--cookies-from-browser`); a manual Cookie file remains optional.
 - `!c` / `!cookie` opens a Cookie text editor.
@@ -50,6 +51,15 @@ make install-local
 dler --help
 ```
 
+## Platform support
+
+The current release is tested on Linux (Arch Linux / Omarchy). The core CLI
+logic is ordinary Python, but the TUI currently imports Unix-only `termios`,
+uses process-group signaling, and ships Bash launchers. Windows support
+therefore requires a compatibility layer (for example `windows-curses`),
+Windows-specific process termination, and a `.cmd` or packaged entry point.
+Windows is not currently listed as a supported platform.
+
 ## Main Composer
 
 The bottom composer behaves like a compact AI command input:
@@ -68,9 +78,10 @@ The footer shows the output directory and `best video/audio` on the left, with
 `/ commands · ? help · ^C quit` on the right. The status area shows only the
 latest message; full history is available through `/log`.
 
-Typing a URL and pressing `Enter` starts downloading immediately using the
-quality already configured by `/quality`. Errors and status messages never
-appear inside the composer.
+Typing a URL and pressing `Enter` starts downloading immediately with the
+quality currently selected through `/quality`. A new URL does not open a
+separate quality prompt. Errors and status messages never appear inside the
+composer.
 
 Typing `/` or `!` opens a selectable command palette directly above the
 composer. Every row includes a command description. Use `Up` / `Down` to choose
@@ -85,8 +96,10 @@ Use `Up` / `Down` for command history, `Tab` to complete commands and paths,
 
 ### Download Modes
 
-`/quality` sets the persistent download quality for `/import` batches and new
-TUI downloads. The default is `video-best`:
+Run `/quality` to open the quality selector, or use `/quality NAME` to set a
+mode directly. This is the single control for video and audio quality. The
+selection persists and applies to URL input, `/import` batches, and new TUI
+downloads. The default is `video-best`:
 
 | Mode | Meaning |
 |------|---------|
@@ -159,12 +172,12 @@ the complete URL remains available to the downloader.
 
 | Command | Action |
 |---------|--------|
-| `/url URL` | Download a URL using the configured quality |
+| `/url URL` | Download a URL using the quality selected with `/quality` |
 | `/cookie PATH` | Set and validate a Cookie file (overrides the browser) |
 | `/cookie clear` | Remove the saved Cookie path (browser auto resumes) |
 | `/output PATH` | Change the download directory |
 | `/import FILE` | Import a URL-list text file |
-| `/quality [NAME]` | Set download quality; defaults to best video/audio |
+| `/quality [NAME]` | Choose video/audio quality; defaults to best video/audio |
 | `/queue` | Focus the queue (same as `Tab`) |
 | `/clear` | Clear completed, failed, and cancelled downloads |
 | `/doctor` | Check dependencies, paths, and cookie source |

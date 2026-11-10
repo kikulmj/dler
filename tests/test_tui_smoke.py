@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from dler import __version__
 from dler.theme import (
     BACKGROUND,
     DARK_ROLE_RGB,
@@ -402,7 +403,7 @@ exit 0
 
             try:
                 self.assertTrue(read_until(b"[URL]"))
-                self.assertIn("dler 0.6.2", rendered())
+                self.assertIn(f"dler {__version__}", rendered())
                 self.assertIn("DOWNLOADS", rendered())
                 self.assertIn("No downloads yet", rendered())
                 self.assertIsNone(process.poll())
