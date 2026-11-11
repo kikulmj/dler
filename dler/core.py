@@ -722,6 +722,27 @@ def parse_ytdlp_args_text(content: str) -> list[str]:
     return args
 
 
+def format_ytdlp_args(args: Sequence[str]) -> str:
+    """Render one yt-dlp option group per line."""
+    def render(value: str) -> str:
+        if value and not any(
+            character.isspace() or character in {"'", '"', "\\", "#"}
+            for character in value
+        ):
+            return value
+        return shlex.quote(value)
+
+    lines: list[list[str]] = []
+    for value in args:
+        if value.startswith("-") or not lines:
+            lines.append([value])
+        else:
+            lines[-1].append(value)
+    return "\n".join(" ".join(render(value) for value in line) for line in lines) + (
+        "\n" if lines else ""
+    )
+
+
 def _clean_ytdlp_args_text(content: str) -> str:
     """Keep only active option lines; template comments are not configuration."""
     return "\n".join(
@@ -755,7 +776,7 @@ def read_ytdlp_args(path: str | Path | None = None) -> list[str]:
         ):
             args = list(configured_list)
             if args:
-                atomic_write_text(source, shlex.join(args) + "\n")
+                atomic_write_text(source, format_ytdlp_args(args))
             return args
         configured_text = config.get("ytdlp_args_text")
         if isinstance(configured_text, str):

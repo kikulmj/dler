@@ -22,6 +22,7 @@ from dler.core import (
     complete_path,
     detect_default_browser,
     fetch_info,
+    format_ytdlp_args,
     format_seconds,
     guess_download_kind,
     load_config,
@@ -299,6 +300,27 @@ class CoreTests(unittest.TestCase):
         )
         with self.assertRaises(DlerError):
             parse_ytdlp_args_text("not an option\n")
+
+    def test_ytdlp_args_render_one_option_group_per_line(self) -> None:
+        args = [
+            "--format",
+            "bv*+ba/b",
+            "--cookies-from-browser",
+            "firefox",
+            "--output",
+            "/tmp/%(title)s.%(ext)s",
+            "--limit-rate",
+            "5M",
+        ]
+        rendered = format_ytdlp_args(args)
+        self.assertEqual(
+            rendered,
+            "--format bv*+ba/b\n"
+            "--cookies-from-browser firefox\n"
+            "--output /tmp/%(title)s.%(ext)s\n"
+            "--limit-rate 5M\n",
+        )
+        self.assertEqual(parse_ytdlp_args_text(rendered), args)
 
     def test_cli_and_setup_share_one_raw_ytdlp_args_file(self) -> None:
         with patch.dict(

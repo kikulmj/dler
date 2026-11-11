@@ -34,6 +34,7 @@ from .core import (
     doctor_checks,
     ensure_ytdlp_config,
     fetch_info,
+    format_ytdlp_args,
     inspect_cookie_text,
     load_config,
     normalize_url,
@@ -1430,12 +1431,16 @@ class DlerTUI:
 
     def _ensure_ytdlp_args_file(self) -> None:
         if self.extra_ytdlp_args:
+            atomic_write_text(
+                ensure_ytdlp_config(),
+                format_ytdlp_args(self.extra_ytdlp_args),
+            )
             return
         args = self._default_ytdlp_args()
         if not args:
             return
         path = ensure_ytdlp_config()
-        atomic_write_text(path, shlex.join(args) + "\n")
+        atomic_write_text(path, format_ytdlp_args(args))
         self.extra_ytdlp_args = args
         self.manager.set_extra_ytdlp_args(args)
 
@@ -1471,7 +1476,10 @@ class DlerTUI:
             extras.append(value)
             index += 1
         args = [*self._default_ytdlp_args(), *extras]
-        atomic_write_text(ensure_ytdlp_config(), shlex.join(args) + "\n")
+        atomic_write_text(
+            ensure_ytdlp_config(),
+            format_ytdlp_args(args),
+        )
         self.extra_ytdlp_args = args
         self.manager.set_extra_ytdlp_args(args)
         self._ui_dirty = True
