@@ -199,6 +199,7 @@ the complete URL remains available to the downloader.
 | `/queue` | Focus the queue (same as `Tab`) |
 | `/clear` | Clear completed, failed, and cancelled downloads |
 | `/doctor` | Check dependencies, paths, and cookie source |
+| `/log` | Open the complete log for the current session |
 | `/help` | Show the complete command reference |
 | `/quit` | Quit |
 

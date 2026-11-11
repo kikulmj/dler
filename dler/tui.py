@@ -70,6 +70,7 @@ SLASH_COMMANDS = {
     "/queue": "select downloads; p play · s stop · d delete · r retry",
     "/clear": "clear finished queue items",
     "/doctor": "check dependencies and paths",
+    "/log": "view the complete current-session log",
     "/help": "show command help",
     "/quit": "quit dler",
 }
@@ -90,7 +91,7 @@ COMMANDS_WITH_ARGUMENTS = {
 
 PATH_COMMANDS = {"/cookie", "/output", "/import"}
 CHOICE_COMMANDS = {"/mode", "/quality"}
-HIDDEN_COMMANDS = {"/mode", "/log", "/h", "/q"}
+HIDDEN_COMMANDS = {"/mode", "/h", "/q"}
 QUALITY_ALIASES = {
     "best": "video-best",
     "highest": "video-best",
@@ -192,8 +193,22 @@ def summarize_error(text: str) -> str:
         return "download failed"
     for line in reversed(lines):
         if "error" in line.lower():
-            return shorten_url(line.removeprefix("ERROR: ").strip(), 110)
-    return shorten_url(lines[-1], 110)
+            clean = line.removeprefix("ERROR: ").strip()
+            extractor = re.search(r"\[[^\]]+\]", clean)
+            http_error = re.search(
+                r"HTTP Error\s+\d+(?::\s*[^()]+)?",
+                clean,
+            )
+            if http_error:
+                message = http_error.group(0).strip()
+                return (
+                    f"{extractor.group(0)} {message}"
+                    if extractor
+                    else message
+                )
+            return shorten_url(clean, 88)
+    clean = lines[-1].removeprefix("ERROR: ").strip()
+    return shorten_url(clean, 88)
 
 
 def content_bounds(terminal_width: int) -> tuple[int, int]:

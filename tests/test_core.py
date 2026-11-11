@@ -431,6 +431,27 @@ class CoreTests(unittest.TestCase):
         self.assertNotIn("--cookies-from-browser", with_file)
         self.assertIn("--cookies", with_file)
 
+    def test_chromium_cookie_uses_gnome_keyring(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/test-bus"},
+            ),
+            patch.object(core_module.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(core_module.subprocess, "run") as run,
+        ):
+            command = build_download_command(
+                "https://example.com/video",
+                output_dir=self.root,
+                browser="chromium",
+                ytdlp=str(self.fake_ytdlp),
+            )
+        self.assertEqual(
+            command[command.index("--cookies-from-browser") + 1],
+            "chromium+gnomekeyring",
+        )
+        run.assert_called_once()
+
     def test_resolve_mode(self) -> None:
         spec = resolve_mode("video-1080", "https://example.com/v")
         self.assertEqual(spec.kind, "video")

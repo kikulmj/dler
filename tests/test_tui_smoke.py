@@ -163,7 +163,7 @@ class DisplayLayoutTests(unittest.TestCase):
         )
         self.assertEqual(
             summarize_error(message),
-            "[BiliBili] Unable to download webpage: HTTP Error 412",
+            "[BiliBili] HTTP Error 412",
         )
 
     def test_log_keeps_full_error_and_scrolls_older(self) -> None:
@@ -228,10 +228,24 @@ class DisplayLayoutTests(unittest.TestCase):
                 "/queue",
                 "/clear",
                 "/doctor",
+                "/log",
                 "/help",
                 "/quit",
             ],
         )
+
+    def test_command_palette_scrolls_to_log(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.composer = "/"
+        interface.composer_cursor = 1
+        interface.history = []
+        interface.history_index = 0
+        interface.palette_index = 0
+        interface.palette_navigated = False
+        for _ in range(list(SLASH_COMMANDS).index("/log")):
+            interface._handle_composer_key(curses.KEY_DOWN)
+        entries = interface._palette_entries()
+        self.assertEqual(entries[interface.palette_index][0], "/log")
 
     def test_editor_palette_has_no_duplicate_cookie_command(self) -> None:
         self.assertEqual(list(BANG_COMMANDS), ["!cookie", "!setup"])

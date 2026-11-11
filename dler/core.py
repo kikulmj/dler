@@ -705,7 +705,31 @@ def detect_default_browser(config: dict[str, Any] | None = None) -> str | None:
 def browser_cookie_args(browser: str | None) -> list[str]:
     if not browser:
         return []
-    return ["--cookies-from-browser", browser]
+    specification = browser
+    browser_name = browser.split(":", 1)[0].split("+", 1)[0]
+    if (
+        "+" not in browser
+        and browser_name in {"chrome", "chromium", "brave", "edge", "vivaldi"}
+        and os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        and shutil.which("gnome-keyring-daemon")
+        and shutil.which("secret-tool")
+    ):
+        try:
+            subprocess.run(
+                [
+                    "gnome-keyring-daemon",
+                    "--start",
+                    "--components=secrets",
+                ],
+                capture_output=True,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            specification = f"{browser}+gnomekeyring"
+    return ["--cookies-from-browser", specification]
 
 
 def ytdlp_config_path() -> Path:
