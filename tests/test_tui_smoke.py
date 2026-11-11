@@ -596,6 +596,10 @@ exit 0
 
                 send("/quality audio\n")
                 self.assertTrue(read_until(b"audio best"))
+                setup_path = temp_path / "config" / "dler" / "yt-dlp.args"
+                setup_args = setup_path.read_text(encoding="utf-8")
+                self.assertIn("--format ba/b", setup_args)
+                self.assertIn("--extract-audio", setup_args)
                 send("https://example.com/audio.mp3\n")
                 self.assertTrue(
                     read_until(
@@ -633,7 +637,6 @@ exit 0
                 send("\x1b")
                 self.assertTrue(read_until(b"Editor closed"))
 
-                setup_path = temp_path / "config" / "dler" / "yt-dlp.args"
                 setup_path.write_text(
                     "--limit-rate 5M\n",
                     encoding="utf-8",
@@ -643,7 +646,7 @@ exit 0
                 self.assertTrue(read_until(b"--limit-rate 5M"))
                 send("\x13")
                 self.assertTrue(
-                    read_until(b"2 arguments"),
+                    read_until(b"13 arguments"),
                     rendered()[-4000:],
                 )
                 send("\x1b")
@@ -660,9 +663,9 @@ exit 0
                 time.sleep(0.3)
                 download_log = (temp_path / "download.log").read_text(encoding="utf-8")
                 self.assertIn("--limit-rate 5M", download_log)
-                self.assertEqual(
+                self.assertIn(
+                    "--limit-rate 5M",
                     setup_path.read_text(encoding="utf-8"),
-                    "--limit-rate 5M\n",
                 )
                 config_path = temp_path / "config" / "dler" / "config.json"
 

@@ -1343,6 +1343,7 @@ class DlerTUI:
 
     def _open_setup_editor(self) -> None:
         self._refresh_setup_state()
+        self._rebuild_managed_ytdlp_args()
         path = ensure_ytdlp_config()
         try:
             content = self._sync_setup_editor_content(
