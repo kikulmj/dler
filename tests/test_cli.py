@@ -144,6 +144,47 @@ class CliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["data"]["mode"], "audio-high")
 
+    def test_download_reads_shared_ytdlp_arguments(self) -> None:
+        config_dir = self.root / "config" / "dler"
+        config_dir.mkdir(parents=True)
+        (config_dir / "config.json").write_text(
+            json.dumps({"ytdlp_args_text": "--limit-rate 5M\n"}),
+            encoding="utf-8",
+        )
+        result = self.run_cli(
+            "download",
+            "https://example.com/video",
+            "--json",
+            "--out",
+            str(self.root / "downloads"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.root / "yt-dlp-args.log").read_text(encoding="utf-8")
+        self.assertIn("--limit-rate 5M", log)
+
+    def test_download_persists_cli_settings_to_shared_config(self) -> None:
+        output = self.root / "chosen-downloads"
+        result = self.run_cli(
+            "download",
+            "https://example.com/video",
+            "--mode",
+            "video-720",
+            "--format",
+            "bv*[height<=720]+ba/b",
+            "--out",
+            str(output),
+            "--json",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(
+            (self.root / "config" / "dler" / "config.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(config["mode"], "video-720")
+        self.assertEqual(config["download_dir"], str(output))
+        self.assertEqual(config["format"], "bv*[height<=720]+ba/b")
+
     def test_download_dry_run_rejects_unknown_mode(self) -> None:
         result = self.run_cli(
             "download",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import curses
 import fcntl
 import json
 import os
@@ -14,7 +15,7 @@ import termios
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from dler import __version__
 from dler.theme import (
     BACKGROUND,
@@ -32,6 +33,7 @@ from dler.core import DEFAULT_MODE
 from dler.tui import (
     BANG_COMMANDS,
     CONTENT_MAX_WIDTH,
+    ESCAPE_DELAY_MS,
     QUALITY_ALIASES,
     SLASH_COMMANDS,
     DlerTUI,
@@ -90,8 +92,83 @@ class QueueWindowTests(unittest.TestCase):
         interface._handle_queue_key("p")
         self.assertEqual(played, ["https://example.com/video"])
 
+    def test_mouse_events_do_not_replace_composer_with_history(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.composer = "/quality video-1080"
+        interface.history = ["/help"]
+        interface.history_index = 1
+        interface._ui_dirty = False
+        with patch("dler.tui.curses.getmouse") as getmouse:
+            interface._dispatch_key(curses.KEY_MOUSE)
+        self.assertEqual(interface.composer, "/quality video-1080")
+        self.assertEqual(interface.history_index, 1)
+        getmouse.assert_called_once_with()
+
+    def test_up_and_down_navigate_multiple_slash_commands(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.composer = ""
+        interface.composer_cursor = 0
+        interface.history = ["/help", "/clear", "/quality video-1080"]
+        interface.history_index = len(interface.history)
+        interface.palette_index = 0
+        interface.palette_navigated = False
+
+        interface._handle_composer_key(curses.KEY_UP)
+        self.assertEqual(interface.composer, "/quality video-1080")
+        interface._handle_composer_key(curses.KEY_UP)
+        self.assertEqual(interface.composer, "/clear")
+        interface._handle_composer_key(curses.KEY_UP)
+        self.assertEqual(interface.composer, "/help")
+
+        interface._handle_composer_key(curses.KEY_DOWN)
+        self.assertEqual(interface.composer, "/clear")
+        interface._handle_composer_key(curses.KEY_DOWN)
+        self.assertEqual(interface.composer, "/quality video-1080")
+
+    def test_editing_after_history_returns_arrows_to_command_palettes(
+        self,
+    ) -> None:
+        for prefix in ("!", "/"):
+            with self.subTest(prefix=prefix):
+                interface = object.__new__(DlerTUI)
+                interface.composer = ""
+                interface.composer_cursor = 0
+                interface.history = ["/help", "/clear"]
+                interface.history_index = len(interface.history)
+                interface.palette_index = 0
+                interface.palette_navigated = False
+
+                interface._handle_composer_key(curses.KEY_UP)
+                self.assertEqual(interface.composer, "/clear")
+
+                interface._handle_composer_key("\x15")
+                interface._handle_composer_key(prefix)
+                self.assertEqual(interface.composer, prefix)
+
+                interface._handle_composer_key(curses.KEY_DOWN)
+                self.assertEqual(interface.composer, prefix)
+                self.assertEqual(interface.palette_index, 1)
+                self.assertTrue(interface.palette_navigated)
+
 
 class DisplayLayoutTests(unittest.TestCase):
+    def test_terminal_uses_short_escape_delay(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.screen = Mock()
+        interface._mouse_enabled = False
+        interface._ui_dirty = False
+        with (
+            patch("dler.tui.curses.raw"),
+            patch("dler.tui.curses.noecho"),
+            patch("dler.tui.curses.set_escdelay") as set_escape_delay,
+            patch("dler.tui.curses.mousemask", return_value=(0, 0)),
+            patch("dler.tui.curses.mouseinterval"),
+            patch("dler.tui.curses.has_colors", return_value=False),
+            patch("dler.tui.curses.curs_set"),
+        ):
+            interface._setup_terminal()
+        set_escape_delay.assert_called_once_with(ESCAPE_DELAY_MS)
+
     def test_content_column_is_centered_and_capped(self) -> None:
         self.assertEqual(content_bounds(80), (0, 80))
         self.assertEqual(content_bounds(120), (5, CONTENT_MAX_WIDTH))
@@ -143,30 +220,63 @@ class DisplayLayoutTests(unittest.TestCase):
     def test_quality_command_persists_short_names(self) -> None:
         interface = object.__new__(DlerTUI)
         interface.download_mode = DEFAULT_MODE
+        interface.custom_format = ""
         interface.url = ""
         interface._log = lambda text, style="info": None
+        interface._rebuild_managed_ytdlp_args = lambda: None
         with patch("dler.tui.save_config") as save:
             interface._configure_quality("1080p")
         self.assertEqual(interface.download_mode, "video-1080")
-        save.assert_called_once_with({"mode": "video-1080"})
+        save.assert_called_once_with({"mode": "video-1080", "format": ""})
 
-    def test_setup_editor_includes_active_settings(self) -> None:
+    def test_setup_editor_contains_only_raw_ytdlp_args(self) -> None:
         interface = object.__new__(DlerTUI)
-        interface.download_mode = "video-1080"
-        interface.output_dir = Path("/tmp/output")
-        interface.cookie_path = None
-        interface.browser_cookie = "firefox"
-        synced = interface._sync_setup_editor_content("")
-        self.assertIn("# [dler settings:begin]", synced)
-        self.assertIn("video 1080p (video-1080)", synced)
-        self.assertIn("/tmp/output", synced)
-        self.assertIn("auto · firefox browser", synced)
-        self.assertEqual(synced.count("# [dler settings:begin]"), 1)
+        synced = interface._sync_setup_editor_content(
+            "# old template comment\n"
+            "--limit-rate 5M\n"
+            "--proxy http://127.0.0.1:7890\n"
+        )
         self.assertEqual(
-            interface._sync_setup_editor_content(synced).count(
-                "# [dler settings:begin]"
-            ),
-            1,
+            synced,
+            "--limit-rate 5M\n--proxy http://127.0.0.1:7890\n",
+        )
+        self.assertNotIn("old template comment", synced)
+        self.assertEqual(interface._sync_setup_editor_content(synced), synced)
+
+    def test_setup_raw_editor_updates_next_download_args(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.editor_kind = "setup"
+        interface.editor_path = Path("/tmp/yt-dlp.args")
+        interface.editor_lines = [
+            "# comment",
+            "--limit-rate 5M",
+            "--proxy http://127.0.0.1:7890",
+        ]
+        interface.editor_dirty = True
+        interface.editor_exit_armed = False
+        interface.editor_status = ""
+        interface.extra_ytdlp_args = []
+        interface.manager = Mock()
+        interface._ui_dirty = False
+        interface._log = lambda text, style="info": None
+        with patch("dler.tui.atomic_write_text") as write:
+            interface._save_editor()
+        self.assertEqual(
+            interface.extra_ytdlp_args,
+            [
+                "--limit-rate",
+                "5M",
+                "--proxy",
+                "http://127.0.0.1:7890",
+            ],
+        )
+        self.assertTrue(interface._ui_dirty)
+        interface.manager.set_extra_ytdlp_args.assert_called_once_with(
+            interface.extra_ytdlp_args
+        )
+        write.assert_called_once_with(
+            Path("/tmp/yt-dlp.args"),
+            "--limit-rate 5M\n--proxy http://127.0.0.1:7890\n",
         )
 
     def test_palette_falls_back_to_nearest_xterm_256_color(self) -> None:
@@ -226,6 +336,43 @@ class DisplayLayoutTests(unittest.TestCase):
         interface.colors = {}
         interface._add(0, 1, "中A", "text")
         self.assertEqual(screen.writes, [(0, 46, "中A")])
+
+    def test_top_bar_keeps_original_context_layout(self) -> None:
+        class Screen:
+            def __init__(self) -> None:
+                self.writes: list[tuple[int, int, str]] = []
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return 24, 240
+
+            def addnstr(
+                self,
+                y: int,
+                x: int,
+                text: str,
+                length: int,
+                attr: int,
+            ) -> None:
+                del length, attr
+                self.writes.append((y, x, text))
+
+        interface = object.__new__(DlerTUI)
+        interface.screen = screen = Screen()
+        interface._origin_x = 0
+        interface._content_width = 200
+        interface.colors = {}
+        interface.context_url = "https://example.com/video"
+        interface.cookie_path = None
+        interface.browser_cookie = "firefox"
+        interface.output_dir = Path("/tmp/output")
+        interface._draw_context(200)
+        preview = " ".join(text for _, _, text in screen.writes)
+        self.assertIn("URL", preview)
+        self.assertIn("https://example.com/video", preview)
+        self.assertIn("Cookie", preview)
+        self.assertIn("auto · firefox browser", preview)
+        self.assertIn("Output", preview)
+        self.assertIn("/tmp/output", preview)
 
     def test_resize_syncs_curses_geometry(self) -> None:
         class Screen:
@@ -294,6 +441,45 @@ class DisplayLayoutTests(unittest.TestCase):
         self.assertEqual(
             interface.context_url,
             "https://example.com/video",
+        )
+
+    def test_setup_editor_refreshes_shared_cli_settings(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.download_mode = "video-best"
+        interface.output_dir = Path("/tmp/old")
+        interface.cookie_path = None
+        interface.browser_cookie = None
+        interface.extra_ytdlp_args = []
+        interface.manager = Mock()
+        interface._log = lambda text, style="info": None
+        config = {
+            "mode": "audio-high",
+            "download_dir": "/tmp/new",
+            "cookie": "",
+            "browser": "google-chrome",
+        }
+        with (
+            patch("dler.tui.load_config", return_value=config),
+            patch("dler.tui.resolve_output_dir", return_value=Path("/tmp/new")),
+            patch("dler.tui.resolve_cookie", return_value=None),
+            patch("dler.tui.detect_default_browser", return_value="chrome"),
+            patch(
+                "dler.tui.read_ytdlp_args",
+                return_value=["--proxy", "http://127.0.0.1:7890"],
+            ),
+        ):
+            interface._refresh_setup_state()
+
+        self.assertEqual(interface.download_mode, "audio-high")
+        self.assertEqual(interface.output_dir, Path("/tmp/new"))
+        self.assertEqual(interface.browser_cookie, "chrome")
+        self.assertEqual(
+            interface.extra_ytdlp_args,
+            ["--proxy", "http://127.0.0.1:7890"],
+        )
+        interface.manager.set_browser_cookie.assert_called_once_with("chrome")
+        interface.manager.set_extra_ytdlp_args.assert_called_once_with(
+            ["--proxy", "http://127.0.0.1:7890"]
         )
 
 
@@ -419,6 +605,7 @@ exit 0
                 )
                 self.assertTrue(read_until(b"TUI test video"))
                 self.assertTrue(read_until(b"Completed: TUI test video"))
+                self.assertIn("size 1MiB", rendered())
                 download_log = (temp_path / "download.log").read_text(encoding="utf-8")
                 self.assertIn("--extract-audio", download_log)
                 send("/clear\n")
@@ -446,11 +633,19 @@ exit 0
                 send("\x1b")
                 self.assertTrue(read_until(b"Editor closed"))
 
+                setup_path = temp_path / "config" / "dler" / "yt-dlp.args"
+                setup_path.write_text(
+                    "--limit-rate 5M\n",
+                    encoding="utf-8",
+                )
                 send("!setup\n")
-                self.assertTrue(read_until(b"YT-DLP SETUP"))
-                send("--limit-rate 5M\n")
+                self.assertTrue(read_until(b"YT-DLP ARGUMENTS"))
+                self.assertTrue(read_until(b"--limit-rate 5M"))
                 send("\x13")
-                self.assertTrue(read_until(b"Saved yt-dlp setup"))
+                self.assertTrue(
+                    read_until(b"2 arguments"),
+                    rendered()[-4000:],
+                )
                 send("\x1b")
                 self.assertTrue(read_until(b"Editor closed"))
 
@@ -465,7 +660,10 @@ exit 0
                 time.sleep(0.3)
                 download_log = (temp_path / "download.log").read_text(encoding="utf-8")
                 self.assertIn("--limit-rate 5M", download_log)
-
+                self.assertEqual(
+                    setup_path.read_text(encoding="utf-8"),
+                    "--limit-rate 5M\n",
+                )
                 config_path = temp_path / "config" / "dler" / "config.json"
 
                 def read_config() -> dict:

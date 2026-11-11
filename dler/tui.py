@@ -75,7 +75,7 @@ SLASH_COMMANDS = {
 
 BANG_COMMANDS = {
     "!cookie": "open the Cookie text editor",
-    "!setup": "open the yt-dlp setup text editor",
+    "!setup": "edit the yt-dlp arguments used by the CLI and TUI",
 }
 
 COMMANDS_WITH_ARGUMENTS = {
@@ -105,6 +105,7 @@ QUALITY_ALIASES = {
 CONTENT_MAX_WIDTH = 110
 MIN_UI_WIDTH = 60
 MIN_UI_HEIGHT = 20
+ESCAPE_DELAY_MS = 25
 URL_IN_TEXT_RE = re.compile(r"https?://[^\s)]+")
 
 
@@ -305,9 +306,11 @@ class DlerTUI:
         ).strip().lower()
         if self.download_mode not in MODES:
             self.download_mode = DEFAULT_MODE
+        self.custom_format = str(self.config.get("format") or "").strip()
         self.truecolor = False
         self._origin_x = 0
         self._content_width = 0
+        self._mouse_enabled = False
         self._ui_dirty = True
         self._screen_size = (0, 0)
         self._spinner_value: int | None = None
@@ -326,6 +329,7 @@ class DlerTUI:
             extra_ytdlp_args=self.extra_ytdlp_args,
             on_change=lambda: self.events.put(("refresh", None)),
         )
+        self._ensure_ytdlp_args_file()
 
         self.editor_kind = ""
         self.editor_path = Path()
@@ -390,6 +394,18 @@ class DlerTUI:
         curses.noecho()
         self.screen.keypad(True)
         self.screen.timeout(0)
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(ESCAPE_DELAY_MS)
+        if all(
+            hasattr(curses, name)
+            for name in ("mousemask", "mouseinterval", "ALL_MOUSE_EVENTS")
+        ):
+            try:
+                curses.mousemask(curses.ALL_MOUSE_EVENTS)
+                curses.mouseinterval(0)
+                self._mouse_enabled = True
+            except curses.error:
+                self._mouse_enabled = False
         try:
             curses.curs_set(1)
         except curses.error:
@@ -538,6 +554,14 @@ class DlerTUI:
 
     def _dispatch_key(self, key: int | str) -> None:
         self._ui_dirty = True
+        if key == curses.KEY_MOUSE:
+            # Consume terminal wheel/click events so they cannot masquerade as
+            # Up/Down keys and replace the composer with command history.
+            try:
+                curses.getmouse()
+            except curses.error:
+                pass
+            return
         if key == curses.KEY_RESIZE:
             self._sync_terminal_size()
             return
@@ -645,7 +669,7 @@ class DlerTUI:
         if key == "\x1b":
             self.composer = ""
             self.composer_cursor = 0
-            self.history_index = len(self.history)
+            self._leave_history()
             self._reset_palette()
             return
         if key == "\x16":
@@ -654,6 +678,7 @@ class DlerTUI:
         if key == "\x15":
             self.composer = ""
             self.composer_cursor = 0
+            self._leave_history()
             self._reset_palette()
             return
         if key == "\x17":
@@ -661,6 +686,7 @@ class DlerTUI:
             cut = before.rfind(" ") + 1
             self.composer = before[:cut] + self.composer[self.composer_cursor :]
             self.composer_cursor = cut
+            self._leave_history()
             self._reset_palette()
             return
         if key == "\t":
@@ -683,7 +709,8 @@ class DlerTUI:
             self.composer_cursor = len(self.composer)
             return
         if key in {curses.KEY_UP}:
-            entries = self._palette_entries()
+            browsing_history = self.history_index < len(self.history)
+            entries = [] if browsing_history else self._palette_entries()
             if entries:
                 self.palette_index = max(0, self.palette_index - 1)
                 self.palette_navigated = True
@@ -693,7 +720,8 @@ class DlerTUI:
                 self.composer_cursor = len(self.composer)
             return
         if key in {curses.KEY_DOWN}:
-            entries = self._palette_entries()
+            browsing_history = self.history_index < len(self.history)
+            entries = [] if browsing_history else self._palette_entries()
             if entries:
                 self.palette_index = min(len(entries) - 1, self.palette_index + 1)
                 self.palette_navigated = True
@@ -713,6 +741,7 @@ class DlerTUI:
                     + self.composer[self.composer_cursor :]
                 )
                 self.composer_cursor -= 1
+                self._leave_history()
                 self._reset_palette()
             return
         if key == curses.KEY_DC:
@@ -720,6 +749,7 @@ class DlerTUI:
                 self.composer[: self.composer_cursor]
                 + self.composer[self.composer_cursor + 1 :]
             )
+            self._leave_history()
             self._reset_palette()
             return
         if key == "?" and not self.composer:
@@ -736,6 +766,7 @@ class DlerTUI:
             + self.composer[self.composer_cursor :]
         )
         self.composer_cursor += len(value)
+        self._leave_history()
         self._reset_palette()
 
     def _palette_entries(self) -> list[tuple[str, str, str]]:
@@ -809,6 +840,9 @@ class DlerTUI:
         self.palette_index = 0
         self.palette_navigated = False
 
+    def _leave_history(self) -> None:
+        self.history_index = len(self.history)
+
     def _accept_palette(self, *, execute_exact: bool) -> bool:
         entries = self._palette_entries()
         if not entries:
@@ -832,6 +866,7 @@ class DlerTUI:
             return not execute_exact
         self.composer = insertion
         self.composer_cursor = len(self.composer)
+        self._leave_history()
         self._reset_palette()
         return True
 
@@ -848,11 +883,13 @@ class DlerTUI:
             if len(matches) == 1:
                 self.composer = matches[0] + " "
                 self.composer_cursor = len(self.composer)
+                self._leave_history()
             elif matches:
                 common = os.path.commonprefix(matches)
                 if common:
                     self.composer = common
                     self.composer_cursor = len(common)
+                    self._leave_history()
             return
         command, _, argument = value.partition(" ")
         if command in {"/cookie", "/output", "/import"}:
@@ -862,6 +899,7 @@ class DlerTUI:
             )
             self.composer = f"{command} {completed}"
             self.composer_cursor = len(self.composer)
+            self._leave_history()
 
     def _submit_prompt(self, text: str) -> None:
         value = text.strip()
@@ -969,7 +1007,9 @@ class DlerTUI:
             self._log(str(error), "error")
             return
         self.download_mode = mode
-        save_config({"mode": mode})
+        self.custom_format = ""
+        save_config({"mode": mode, "format": ""})
+        self._rebuild_managed_ytdlp_args()
         self._log(f"Quality: {MODES[mode].label} ({mode})", "success")
 
     def _start_download(
@@ -992,7 +1032,7 @@ class DlerTUI:
             url,
             title or url,
             kind=spec.kind,
-            format_selector=spec.format_selector,
+            format_selector=self.custom_format or spec.format_selector,
             audio_quality=spec.audio_quality,
         )
         self.url = url
@@ -1071,12 +1111,14 @@ class DlerTUI:
         self.cookie_path = cookie
         self.manager.set_cookie(cookie)
         save_config({"cookie": cookie})
+        self._rebuild_managed_ytdlp_args()
         self._log(f"Cookie configured: {summary}", "success")
 
     def _clear_cookie(self) -> None:
         self.cookie_path = None
         self.manager.set_cookie(None)
         save_config({"cookie": ""})
+        self._rebuild_managed_ytdlp_args()
         self._log_cookie_source()
 
     def _configure_output(self, value: str) -> None:
@@ -1088,6 +1130,7 @@ class DlerTUI:
         self.output_dir = output
         self.manager.bind_output(output)
         save_config({"download_dir": str(output)})
+        self._rebuild_managed_ytdlp_args()
         self._log(f"Download directory: {output}", "success")
 
     def _import_url_file(self, path: Path) -> None:
@@ -1114,7 +1157,7 @@ class DlerTUI:
                 url,
                 url,
                 kind=spec.kind,
-                format_selector=spec.format_selector,
+                format_selector=self.custom_format or spec.format_selector,
                 audio_quality=spec.audio_quality,
             )
         self.manager.start_all()
@@ -1298,36 +1341,148 @@ class DlerTUI:
             self._open_editor("cookie", path, content, cookie_json=False)
 
     def _open_setup_editor(self) -> None:
+        self._refresh_setup_state()
         path = ensure_ytdlp_config()
         try:
-            content = path.read_text(encoding="utf-8")
-        except OSError as error:
-            self._log(f"Could not read yt-dlp setup: {error}", "error")
+            content = self._sync_setup_editor_content(
+                path.read_text(encoding="utf-8")
+            )
+        except (DlerError, OSError) as error:
+            self._log(f"Could not read shared config: {error}", "error")
             return
-        content = self._sync_setup_editor_content(content)
         self._open_editor("setup", path, content, cookie_json=False)
 
+    def _refresh_setup_state(self) -> None:
+        """Reload shared CLI/TUI settings before displaying the setup editor."""
+        config = load_config()
+        mode = str(config.get("mode") or self.download_mode).strip().lower()
+        if mode in MODES:
+            self.download_mode = mode
+        self.custom_format = str(config.get("format") or "").strip()
+        try:
+            self.output_dir = resolve_output_dir(None, config)
+        except DlerError:
+            pass
+        try:
+            cookie = resolve_cookie(None, config)
+        except DlerError as error:
+            self._log(f"Could not refresh Cookie settings: {error}", "warning")
+        else:
+            if cookie or not self.cookie_path:
+                self.cookie_path = cookie
+        self.browser_cookie = detect_default_browser(config)
+        if self.cookie_path:
+            self.browser_cookie = None
+        self.manager.set_cookie(self.cookie_path)
+        self.manager.set_browser_cookie(self.browser_cookie)
+        try:
+            self.extra_ytdlp_args = read_ytdlp_args()
+        except DlerError as error:
+            self._log(f"Could not refresh yt-dlp setup: {error}", "warning")
+        else:
+            self.manager.set_extra_ytdlp_args(self.extra_ytdlp_args)
+        if not self.extra_ytdlp_args:
+            self._ensure_ytdlp_args_file()
+
+    def _default_ytdlp_args(self) -> list[str]:
+        spec = resolve_mode(
+            self.download_mode,
+            self.context_url or self.url or "https://example.com/v.mp4",
+        )
+        args: list[str] = []
+        if spec.audio:
+            args.extend(
+                [
+                    "--format",
+                    "ba/b",
+                    "--extract-audio",
+                    "--audio-format",
+                    "mp3",
+                    "--audio-quality",
+                    spec.audio_quality,
+                ]
+            )
+        else:
+            args.extend(
+                [
+                    "--format",
+                    self.custom_format or spec.format_selector or "bv*+ba/b",
+                ]
+            )
+        if self.cookie_path:
+            try:
+                cookie_path = prepare_cookie_file(self.cookie_path)
+            except DlerError:
+                cookie_path = None
+            if cookie_path:
+                args.extend(["--cookies", str(cookie_path)])
+        elif self.browser_cookie:
+            args.extend(
+                ["--cookies-from-browser", self.browser_cookie]
+            )
+        args.extend(
+            [
+                "--output",
+                str(self.output_dir / "%(title)s.%(ext)s"),
+            ]
+        )
+        return args
+
+    def _ensure_ytdlp_args_file(self) -> None:
+        if self.extra_ytdlp_args:
+            return
+        args = self._default_ytdlp_args()
+        if not args:
+            return
+        path = ensure_ytdlp_config()
+        atomic_write_text(path, shlex.join(args) + "\n")
+        self.extra_ytdlp_args = args
+        self.manager.set_extra_ytdlp_args(args)
+
+    def _rebuild_managed_ytdlp_args(self) -> None:
+        managed_with_value = {
+            "--format",
+            "-f",
+            "--cookies",
+            "--cookies-from-browser",
+            "--output",
+            "-o",
+            "--paths",
+            "-P",
+            "--audio-format",
+            "--audio-quality",
+        }
+        managed_flags = {"--extract-audio", "-x"}
+        extras: list[str] = []
+        index = 0
+        current = list(getattr(self, "extra_ytdlp_args", []))
+        while index < len(current):
+            value = current[index]
+            if value in managed_flags or any(
+                value.startswith(option + "=")
+                for option in managed_with_value
+                if option.startswith("--")
+            ):
+                index += 1
+                continue
+            if value in managed_with_value:
+                index += 2
+                continue
+            extras.append(value)
+            index += 1
+        args = [*self._default_ytdlp_args(), *extras]
+        atomic_write_text(ensure_ytdlp_config(), shlex.join(args) + "\n")
+        self.extra_ytdlp_args = args
+        self.manager.set_extra_ytdlp_args(args)
+        self._ui_dirty = True
+
     def _sync_setup_editor_content(self, content: str) -> str:
-        begin = "# [dler settings:begin]"
-        end = "# [dler settings:end]"
-        lines = content.splitlines()
-        if begin in lines and end in lines:
-            start = lines.index(begin)
-            finish = lines.index(end, start)
-            lines = lines[:start] + lines[finish + 1 :]
-        quality = MODES.get(self.download_mode, MODES[DEFAULT_MODE])
-        settings = [
-            begin,
-            "# Active dler settings managed by /quality, /output, and /cookie.",
-            f"# Quality: {quality.label} ({self.download_mode})",
-            f"# Output: {self.output_dir}",
-            f"# Cookie: {self._cookie_label()}",
-            end,
-            "# Add extra yt-dlp arguments below. These lines are editable.",
-            "",
+        lines = [
+            line.strip()
+            for line in content.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
         ]
-        body = "\n".join(lines).strip("\n")
-        return "\n".join(settings) + (body + "\n" if body else "")
+        return "\n".join(lines) + ("\n" if lines else "")
 
     def _open_editor(
         self,
@@ -1350,7 +1505,7 @@ class DlerTUI:
         self.editor_status = (
             f"Cookie editor · {path} · active source: {self._cookie_label()}"
             if kind == "cookie"
-            else f"yt-dlp setup · {path}"
+            else f"yt-dlp arguments · {path}"
         )
 
     def _handle_editor_key(self, key: int | str) -> None:
@@ -1519,19 +1674,24 @@ class DlerTUI:
                 self.cookie_path = str(self.editor_path.resolve())
                 self.manager.set_cookie(self.cookie_path)
                 save_config({"cookie": self.cookie_path})
+                self._rebuild_managed_ytdlp_args()
                 self.editor_status = f"Saved {kind} · {count} cookies"
                 self._log(
                     f"Cookie saved: {kind} · {count} cookies",
                     "success",
                 )
             else:
-                args = parse_ytdlp_args_text(content)
-                atomic_write_text(self.editor_path, content)
+                cleaned = self._sync_setup_editor_content(content)
+                args = parse_ytdlp_args_text(cleaned)
+                atomic_write_text(self.editor_path, cleaned)
                 self.extra_ytdlp_args = args
                 self.manager.set_extra_ytdlp_args(args)
-                self.editor_status = f"Saved yt-dlp setup · {len(args)} arguments"
+                self.editor_lines = cleaned.splitlines()
+                self._ui_dirty = True
+                count = len(args)
+                self.editor_status = f"Saved yt-dlp setup · {count} arguments"
                 self._log(
-                    f"yt-dlp setup saved: {len(args)} arguments",
+                    f"yt-dlp setup saved: {count} arguments",
                     "success",
                 )
         except (DlerError, json.JSONDecodeError, OSError) as error:
@@ -1877,16 +2037,17 @@ class DlerTUI:
                 queue_mode=queue_mode,
             )
             if status == "downloading":
+                size = str(task.get("size") or "--")
                 detail = (
                     f"{task['speed'] or '--'} · ETA {task['eta'] or '--'}"
-                    " · size --"
+                    f" · size {size}"
                 )
                 detail_style = selected_dim if selected else "dim"
             elif status == "error":
                 detail = str(task["error"] or "download failed")
                 detail_style = selected_error if selected else "error"
             elif status == "completed":
-                detail = "completed · size --"
+                detail = f"completed · size {task.get('size') or '--'}"
                 detail_style = selected_dim if selected else "dim"
             elif status == "paused":
                 detail = "paused"
@@ -2174,7 +2335,11 @@ class DlerTUI:
         self._add(y, max(2, width - right_width - 2), right, "dim")
 
     def _draw_editor(self, height: int, width: int) -> None:
-        title = "COOKIE EDITOR" if self.editor_kind == "cookie" else "YT-DLP SETUP"
+        title = (
+            "COOKIE EDITOR"
+            if self.editor_kind == "cookie"
+            else "YT-DLP ARGUMENTS"
+        )
         self._draw_header(width)
         self._add(0, max(20, width // 2 - display_width(title) // 2), title, "text")
         self._add(2, 1, "FILE", "dim")
@@ -2283,7 +2448,7 @@ class DlerTUI:
             "dler command reference",
             "",
             "Paste a URL and press Enter to download",
-            "!cookie: Cookie editor   !setup: yt-dlp setup editor",
+            "!cookie: Cookie editor   !setup: yt-dlp arguments",
             "",
             *[
                 f"{name:<12} {description}"

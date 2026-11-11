@@ -2,7 +2,7 @@
 
 `dler` is a Codex-style interactive terminal UI and composable CLI for
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) on Omarchy. It downloads video or
-audio, maintains a live queue, and provides dedicated Cookie and yt-dlp setup
+audio, maintains a live queue, and provides dedicated Cookie and yt-dlp argument
 editors.
 
 ## Features
@@ -15,7 +15,7 @@ editors.
 - Cookies are read automatically from the default browser
   (`--cookies-from-browser`); a manual Cookie file remains optional.
 - `!c` / `!cookie` opens a Cookie text editor.
-- `!setup` opens a yt-dlp argument editor.
+- `!setup` edits the raw yt-dlp arguments shared by the CLI and TUI.
 - The queue is keyboard-driven: `Tab` focuses it, then `p` play, `s` stop,
   `d` delete, `r` retry, `a` pause/resume all,
   `Enter` start pending.
@@ -31,11 +31,26 @@ editors.
 - mpv
 - ffmpeg
 
-On Arch Linux:
+The source package includes `install.sh`, which detects Arch Linux,
+Debian/Ubuntu, Fedora/RHEL, and openSUSE and installs the runtime dependencies
+automatically. Python source is installed directly, so there is no build step:
 
 ```bash
-sudo pacman -S python yt-dlp mpv ffmpeg
+tar -xzf dler-0.7.0-source.tar.gz
+cd dler-0.7.0-source
+./install.sh
+dler
 ```
+
+To install under `~/.local` instead of `/usr/local`:
+
+```bash
+./install.sh --user
+dler
+```
+
+If dependencies are already installed, use `./install.sh --no-deps`.
+The generated source archive also includes a SHA-256 checksum file.
 
 ## Run
 
@@ -92,7 +107,8 @@ you type, including close-match corrections for common typos. Press `Tab` to
 accept a path suggestion, then `Enter` to execute the command.
 
 Use `Up` / `Down` for command history, `Tab` to complete commands and paths,
-`Ctrl+V` to paste, `Esc` to clear the composer, and `Ctrl+Q` to quit.
+`Ctrl+V` to paste, `Esc` to clear the composer, and `Ctrl+Q` to quit. Mouse
+wheel events are ignored so scrolling cannot replace the composer text.
 
 ### Download Modes
 
@@ -209,7 +225,7 @@ bar shows which cookie source is active (manual file, browser auto, or none).
 The main screen's `/cookie PATH` command validates and activates a file without
 opening the editor.
 
-## yt-dlp Setup Editor
+## yt-dlp Arguments Editor
 
 Enter `!setup` to edit:
 
@@ -217,16 +233,21 @@ Enter `!setup` to edit:
 ${XDG_CONFIG_HOME:-$HOME/.config}/dler/yt-dlp.args
 ```
 
-Write one yt-dlp option group per line, for example:
+This file contains raw yt-dlp options, not dler application settings. The same
+arguments are loaded by TUI metadata requests, TUI downloads, and dler CLI
+downloads. For example:
 
 ```text
-# Optional global yt-dlp arguments.
 --limit-rate 5M
 --proxy http://127.0.0.1:7890
 ```
 
-Lines beginning with `#` and empty lines are ignored. `Ctrl+S` validates and
-activates the arguments for metadata requests and downloads.
+Options added to this file are appended after dler's generated format, Cookie,
+and output options, so they can override those defaults. `Ctrl+S` validates the
+arguments and immediately updates the top-bar preview. The top bar shows the
+effective `--format`, extra yt-dlp options, Cookie option, and output option.
+JSON settings from older dler versions are migrated into this raw argument file
+on first read.
 
 ## URL Text Files
 

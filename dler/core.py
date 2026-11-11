@@ -87,6 +87,7 @@ class DownloadTask:
     progress: float = 0.0
     speed: str = ""
     eta: str = ""
+    size: str = ""
     error: str = ""
     format_selector: str = ""
     audio_quality: str = "0"
@@ -109,6 +110,7 @@ class DownloadTask:
             "progress": self.progress,
             "speed": self.speed,
             "eta": self.eta,
+            "size": self.size,
             "error": self.error,
             "format_selector": self.format_selector,
             "audio_quality": self.audio_quality,
@@ -119,6 +121,10 @@ _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _PROGRESS_RE = re.compile(r"\[download\]\s+(?P<progress>[\d.]+)%")
 _SPEED_RE = re.compile(r"\bat\s+(?P<speed>[\w./]+)")
 _ETA_RE = re.compile(r"\bETA\s+(?P<eta>[\d:]+)")
+_SIZE_RE = re.compile(
+    r"\bof\s+(?:~\s*)?(?P<size>\d+(?:\.\d+)?\s*[KMGTPE]?i?B)\b",
+    re.IGNORECASE,
+)
 _AUDIO_EXTENSIONS = {
     ".aac",
     ".flac",
@@ -158,7 +164,7 @@ def progress_bar(progress: float, width: int) -> str:
     return "█" * full + partial + "░" * (width - full - len(partial))
 
 
-def parse_progress(line: str) -> tuple[float, str, str] | None:
+def parse_progress_details(line: str) -> tuple[float, str, str, str] | None:
     clean_line = _ANSI_RE.sub("", line)
     match = _PROGRESS_RE.search(clean_line)
     if not match:
@@ -169,11 +175,19 @@ def parse_progress(line: str) -> tuple[float, str, str] | None:
         return None
     speed_match = _SPEED_RE.search(clean_line)
     eta_match = _ETA_RE.search(clean_line)
+    size_match = _SIZE_RE.search(clean_line)
     return (
         progress,
         speed_match.group("speed") if speed_match else "",
         eta_match.group("eta") if eta_match else "",
+        size_match.group("size").replace(" ", "") if size_match else "",
     )
+
+
+def parse_progress(line: str) -> tuple[float, str, str] | None:
+    """Parse the legacy progress tuple while detailed callers can read size."""
+    parsed = parse_progress_details(line)
+    return parsed[:3] if parsed else None
 
 
 def normalize_url(url: str) -> str:
@@ -401,9 +415,9 @@ def save_config(values: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     current = load_config()
     current.update(values)
-    path.write_text(
+    atomic_write_text(
+        path,
         json.dumps(current, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
 
 
@@ -625,29 +639,45 @@ _YT_DLP_BROWSERS = {
 }
 
 
+def _normalize_browser_name(value: str) -> str | None:
+    raw = value.strip().lower()
+    name, separator, profile = raw.partition(":")
+    for fragment, browser in _YT_DLP_BROWSERS.items():
+        if fragment in name:
+            return browser + (separator + profile if separator else "")
+    return None
+
+
 def detect_default_browser(config: dict[str, Any] | None = None) -> str | None:
     values = config if config is not None else load_config()
     override = os.environ.get("DLER_BROWSER_COOKIE")
     if override is None:
         override = values.get("browser")
     if override is not None:
-        return str(override).strip() or None
-    try:
-        completed = subprocess.run(
-            ["xdg-settings", "get", "default-web-browser"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if completed.returncode != 0:
-        return None
-    desktop = completed.stdout.strip().lower()
-    stem = desktop.removesuffix(".desktop")
-    for fragment, browser in _YT_DLP_BROWSERS.items():
-        if fragment in stem:
+        value = str(override).strip()
+        return _normalize_browser_name(value) or value or None
+    probes = (
+        ["xdg-settings", "get", "default-web-browser"],
+        ["xdg-mime", "query", "default", "x-scheme-handler/https"],
+        ["xdg-mime", "query", "default", "text/html"],
+    )
+    for command in probes:
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if completed.returncode != 0:
+            continue
+        desktop = completed.stdout.strip().lower()
+        stem = desktop.removesuffix(".desktop")
+        browser = _normalize_browser_name(stem)
+        if browser:
             return browser
     return None
 
@@ -659,19 +689,14 @@ def browser_cookie_args(browser: str | None) -> list[str]:
 
 
 def ytdlp_config_path() -> Path:
+    """Return the dler-managed file containing raw yt-dlp arguments."""
     return config_path().parent / "yt-dlp.args"
 
 
 def ensure_ytdlp_config() -> Path:
     path = ytdlp_config_path()
     if not path.exists():
-        atomic_write_text(
-            path,
-            "# One yt-dlp option argument group per line.\n"
-            "# Example:\n"
-            "# --limit-rate 5M\n"
-            "# --proxy http://127.0.0.1:7890\n",
-        )
+        atomic_write_text(path, "")
     return path
 
 
@@ -697,14 +722,51 @@ def parse_ytdlp_args_text(content: str) -> list[str]:
     return args
 
 
+def _clean_ytdlp_args_text(content: str) -> str:
+    """Keep only active option lines; template comments are not configuration."""
+    return "\n".join(
+        line.strip()
+        for line in content.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ).strip()
+
+
 def read_ytdlp_args(path: str | Path | None = None) -> list[str]:
-    source = Path(path).expanduser() if path else ytdlp_config_path()
+    if path is not None:
+        source = Path(path).expanduser()
+        try:
+            return parse_ytdlp_args_text(source.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        except OSError as error:
+            raise DlerError(
+                f"Could not read yt-dlp setup: {error}",
+                "ytdlp_setup_error",
+            ) from error
+
+    source = ytdlp_config_path()
     try:
-        return parse_ytdlp_args_text(source.read_text(encoding="utf-8"))
+        args_text = source.read_text(encoding="utf-8")
     except FileNotFoundError:
+        config = load_config()
+        configured_list = config.get("ytdlp_args")
+        if isinstance(configured_list, list) and all(
+            isinstance(value, str) for value in configured_list
+        ):
+            args = list(configured_list)
+            if args:
+                atomic_write_text(source, shlex.join(args) + "\n")
+            return args
+        configured_text = config.get("ytdlp_args_text")
+        if isinstance(configured_text, str):
+            cleaned = _clean_ytdlp_args_text(configured_text)
+            if cleaned:
+                atomic_write_text(source, cleaned + "\n")
+            return parse_ytdlp_args_text(cleaned)
         return []
     except OSError as error:
         raise DlerError(f"Could not read yt-dlp setup: {error}", "ytdlp_setup_error") from error
+    return parse_ytdlp_args_text(args_text)
 
 
 def fetch_info(
@@ -720,11 +782,11 @@ def fetch_info(
     executable = ytdlp or require_binary("yt-dlp")
     command = [
         executable,
-        *(extra_ytdlp_args or []),
         "--dump-single-json",
         "--no-playlist",
         *cookie_args(cookie_path),
         *(browser_cookie_args(browser) if not cookie_path else []),
+        *(extra_ytdlp_args or []),
         "--",
         normalized_url,
     ]
@@ -769,7 +831,6 @@ def build_download_command(
     executable = ytdlp or require_binary("yt-dlp")
     command = [
         executable,
-        *(extra_ytdlp_args or []),
         "--newline",
         "--no-playlist",
         *cookie_args(cookie_path),
@@ -789,7 +850,15 @@ def build_download_command(
         )
     else:
         command.extend(["--format", format_selector.strip() or "bv*+ba/b"])
-    command.extend(["--output", str(output_dir / "%(title)s.%(ext)s"), "--", url])
+    command.extend(
+        [
+            "--output",
+            str(output_dir / "%(title)s.%(ext)s"),
+            *(extra_ytdlp_args or []),
+            "--",
+            url,
+        ]
+    )
     return command
 
 
@@ -1043,6 +1112,7 @@ class DownloadManager:
             task.progress = 0
             task.speed = ""
             task.eta = ""
+            task.size = ""
             task.error = ""
             task.output_tail.clear()
             task.cancel_requested = False
@@ -1215,9 +1285,9 @@ class DownloadManager:
                     continue
                 with self._lock:
                     task.output_tail.append(line)
-                    parsed = parse_progress(line)
+                    parsed = parse_progress_details(line)
                     if parsed:
-                        task.progress, task.speed, task.eta = parsed
+                        task.progress, task.speed, task.eta, task.size = parsed
                 self._notify()
         finally:
             process.stdout.close()

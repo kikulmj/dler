@@ -16,6 +16,7 @@ from dler.core import (
     DownloadManager,
     MediaInfo,
     build_download_command,
+    config_path,
     cookie_args,
     cookie_summary,
     complete_path,
@@ -26,15 +27,18 @@ from dler.core import (
     load_config,
     parse_ytdlp_args_text,
     parse_progress,
+    parse_progress_details,
     path_suggestions,
     prepare_cookie_file,
     progress_bar,
     read_url_file,
+    read_ytdlp_args,
     resolve_cookie,
     resolve_mode,
+    resolve_output_dir,
     save_config,
     shorten_url,
-    resolve_output_dir,
+    ytdlp_config_path,
 )
 
 
@@ -92,6 +96,12 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(
             parse_progress("[download]  42.5% of 1GiB at 2MiB/s ETA 00:30"),
             (42.5, "2MiB/s", "00:30"),
+        )
+        self.assertEqual(
+            parse_progress_details(
+                "[download]  42.5% of ~ 1.25GiB at 2MiB/s ETA 00:30"
+            ),
+            (42.5, "2MiB/s", "00:30", "1.25GiB"),
         )
 
     def test_audio_url_detection(self) -> None:
@@ -290,6 +300,63 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(DlerError):
             parse_ytdlp_args_text("not an option\n")
 
+    def test_cli_and_setup_share_one_raw_ytdlp_args_file(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"XDG_CONFIG_HOME": str(self.root / "shared-config")},
+        ):
+            path = ytdlp_config_path()
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "--limit-rate 5M\n--proxy http://127.0.0.1:7890\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(path, config_path())
+            self.assertEqual(
+                read_ytdlp_args(),
+                [
+                    "--limit-rate",
+                    "5M",
+                    "--proxy",
+                    "http://127.0.0.1:7890",
+                ],
+            )
+
+    def test_json_ytdlp_args_migrate_to_raw_args_file(self) -> None:
+        config_root = self.root / "shared-config"
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config_root)}):
+            save_config(
+                {"ytdlp_args": ["--proxy", "http://127.0.0.1:7890"]}
+            )
+            self.assertEqual(
+                read_ytdlp_args(),
+                ["--proxy", "http://127.0.0.1:7890"],
+            )
+            self.assertEqual(
+                ytdlp_config_path().read_text(encoding="utf-8").strip(),
+                "--proxy http://127.0.0.1:7890",
+            )
+
+    def test_json_ytdlp_text_migrates_without_comments(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"XDG_CONFIG_HOME": str(self.root / "shared-config")},
+        ):
+            save_config(
+                {
+                    "ytdlp_args_text": (
+                        "# One yt-dlp option argument group per line.\n"
+                        "# Example:\n"
+                        "--limit-rate 5M\n"
+                    )
+                }
+            )
+            self.assertEqual(read_ytdlp_args(), ["--limit-rate", "5M"])
+            self.assertEqual(
+                ytdlp_config_path().read_text(encoding="utf-8"),
+                "--limit-rate 5M\n",
+            )
+
     def test_download_command(self) -> None:
         command = build_download_command(
             "https://example.com/video",
@@ -388,6 +455,22 @@ class CoreTests(unittest.TestCase):
         with patch.object(core_module.subprocess, "run", lambda *a, **k: unknown):
             self.assertEqual(detect_default_browser({}), None)
 
+    def test_detect_default_browser_falls_back_to_mime_handler(self) -> None:
+        def fake_run(argv, **kwargs):
+            del kwargs
+            if argv[:2] == ["xdg-settings", "get"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="omarchy-browser.desktop\n"
+                )
+            if argv[:2] == ["xdg-mime", "query"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="google-chrome.desktop\n"
+                )
+            return subprocess.CompletedProcess(argv, 1, stdout="")
+
+        with patch.object(core_module.subprocess, "run", fake_run):
+            self.assertEqual(detect_default_browser({}), "chrome")
+
 
     def test_download_queue_completes(self) -> None:
         changes = 0
@@ -411,6 +494,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(task["id"], task_id)
         self.assertEqual(task["status"], "completed")
         self.assertEqual(task["progress"], 100.0)
+        self.assertEqual(task["size"], "1MiB")
         self.assertGreater(changes, 0)
         self.assertEqual(manager.active_count(), 0)
 

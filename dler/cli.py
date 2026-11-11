@@ -24,6 +24,7 @@ from .core import (
     resolve_mode,
     resolve_output_dir,
     run_streaming,
+    save_config,
 )
 from .tui import run_tui
 
@@ -173,6 +174,13 @@ def normalize_argv(argv: Sequence[str]) -> list[str]:
 
 def command_tui(args: argparse.Namespace) -> int:
     output_dir = resolve_output_dir(args.out) if args.out else None
+    updates: dict[str, Any] = {}
+    if args.out:
+        updates["download_dir"] = str(output_dir)
+    if args.cookie:
+        updates["cookie"] = resolve_cookie(args.cookie) or ""
+    if updates:
+        save_config(updates)
     return run_tui(
         initial_url=args.url,
         cookie_path=args.cookie,
@@ -183,6 +191,8 @@ def command_tui(args: argparse.Namespace) -> int:
 def command_info(args: argparse.Namespace) -> int:
     config = load_config()
     cookie = resolve_cookie(args.cookie, config)
+    if args.cookie:
+        save_config({"cookie": cookie or ""})
     media = fetch_info(
         args.url,
         cookie_path=cookie,
@@ -223,6 +233,17 @@ def command_download(args: argparse.Namespace) -> int:
         else (args.mode or configured_mode).strip().lower()
     )
     resolved_specs = {url: resolve_mode(mode, url) for url in urls}
+    updates: dict[str, Any] = {}
+    if args.audio or args.mode:
+        updates["mode"] = mode
+    if args.out:
+        updates["download_dir"] = str(output_dir)
+    if args.cookie:
+        updates["cookie"] = cookie or ""
+    if args.format:
+        updates["format"] = args.format
+    if updates:
+        save_config(updates)
     if args.dry_run:
         media = [
             fetch_info(
@@ -310,6 +331,8 @@ def command_play(args: argparse.Namespace) -> int:
     executable = require_binary("mpv")
     config = load_config()
     cookie = resolve_cookie(args.cookie, config)
+    if args.cookie:
+        save_config({"cookie": cookie or ""})
     command = [executable]
     if cookie:
         command.append(f"--ytdl-raw-options=cookies={cookie}")

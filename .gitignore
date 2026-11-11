@@ -8,3 +8,4 @@ pkgbuild/*.pkg.tar*
 pkgbuild/*.tar.gz
 pkgbuild/src/
 pkgbuild/pkg/
+/archive/
