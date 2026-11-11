@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$PROJECT_DIR/dler/__init__.py")"
+DIST_DIR="${DIST_DIR:-$PROJECT_DIR/dist}"
+SOURCE_NAME="dler-$VERSION-source"
+TEMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TEMP_DIR"' EXIT
+
+mkdir -p "$DIST_DIR" "$TEMP_DIR/$SOURCE_NAME/dler" \
+    "$TEMP_DIR/$SOURCE_NAME/packaging" "$TEMP_DIR/$SOURCE_NAME/bin" \
+    "$TEMP_DIR/$SOURCE_NAME/examples" "$TEMP_DIR/$SOURCE_NAME/pkgbuild" \
+    "$TEMP_DIR/$SOURCE_NAME/tests"
+cp "$PROJECT_DIR/README.md" "$PROJECT_DIR/LICENSE" \
+    "$PROJECT_DIR/install.sh" "$PROJECT_DIR/Makefile" \
+    "$TEMP_DIR/$SOURCE_NAME/"
+cp "$PROJECT_DIR"/dler/*.py "$TEMP_DIR/$SOURCE_NAME/dler/"
+cp "$PROJECT_DIR/packaging/dler-launch" "$TEMP_DIR/$SOURCE_NAME/packaging/"
+cp "$PROJECT_DIR"/bin/build "$PROJECT_DIR"/bin/dler \
+    "$PROJECT_DIR"/bin/install "$PROJECT_DIR"/bin/package-source \
+    "$PROJECT_DIR"/bin/run "$PROJECT_DIR"/bin/test \
+    "$TEMP_DIR/$SOURCE_NAME/bin/"
+cp "$PROJECT_DIR"/examples/* "$TEMP_DIR/$SOURCE_NAME/examples/"
+cp "$PROJECT_DIR"/pkgbuild/PKGBUILD "$PROJECT_DIR"/pkgbuild/dler.desktop \
+    "$PROJECT_DIR"/pkgbuild/dler.svg "$TEMP_DIR/$SOURCE_NAME/pkgbuild/"
+cp "$PROJECT_DIR"/tests/test_*.py "$PROJECT_DIR"/tests/web_interaction.cjs \
+    "$TEMP_DIR/$SOURCE_NAME/tests/"
+cp -a "$PROJECT_DIR/web" "$TEMP_DIR/$SOURCE_NAME/"
+
+chmod 755 "$TEMP_DIR/$SOURCE_NAME/install.sh" \
+    "$TEMP_DIR/$SOURCE_NAME"/bin/* \
+    "$TEMP_DIR/$SOURCE_NAME/packaging/dler-launch"
+
+tar -C "$TEMP_DIR" -czf "$DIST_DIR/$SOURCE_NAME.tar.gz" "$SOURCE_NAME"
+(
+    cd "$DIST_DIR"
+    sha256sum "$SOURCE_NAME.tar.gz" >"$SOURCE_NAME.tar.gz.sha256"
+)
+
+echo "$DIST_DIR/$SOURCE_NAME.tar.gz"
+cat "$DIST_DIR/$SOURCE_NAME.tar.gz.sha256"

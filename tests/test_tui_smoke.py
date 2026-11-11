@@ -14,6 +14,7 @@ import tempfile
 import termios
 import time
 import unittest
+from collections import deque
 from pathlib import Path
 from unittest.mock import Mock, patch
 from dler import __version__
@@ -44,6 +45,7 @@ from dler.tui import (
     progress_segments,
     queue_row_selected,
     queue_window,
+    summarize_error,
 )
 
 
@@ -98,6 +100,7 @@ class QueueWindowTests(unittest.TestCase):
         interface.history = ["/help"]
         interface.history_index = 1
         interface._ui_dirty = False
+        interface.log_visible = False
         with patch("dler.tui.curses.getmouse") as getmouse:
             interface._dispatch_key(curses.KEY_MOUSE)
         self.assertEqual(interface.composer, "/quality video-1080")
@@ -152,6 +155,33 @@ class QueueWindowTests(unittest.TestCase):
 
 
 class DisplayLayoutTests(unittest.TestCase):
+    def test_error_summary_uses_root_error_line(self) -> None:
+        message = (
+            "[BiliBili] Extracting URL: https://example.com/video\n"
+            "WARNING: unable to decrypt cookies\n"
+            "ERROR: [BiliBili] Unable to download webpage: HTTP Error 412"
+        )
+        self.assertEqual(
+            summarize_error(message),
+            "[BiliBili] Unable to download webpage: HTTP Error 412",
+        )
+
+    def test_log_keeps_full_error_and_scrolls_older(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.messages = deque(maxlen=30)
+        interface.log_scroll = 0
+        interface._log(
+            "first-visible-line\nERROR: final-root-cause",
+            "error",
+        )
+        self.assertIn("\n", interface.messages[-1][0])
+        interface._handle_log_key(curses.KEY_UP)
+        self.assertEqual(interface.log_scroll, 1)
+        interface._handle_log_key(curses.KEY_END)
+        self.assertEqual(interface.log_scroll, 0)
+        interface._handle_log_key("q")
+        self.assertFalse(interface.log_visible)
+
     def test_terminal_uses_short_escape_delay(self) -> None:
         interface = object.__new__(DlerTUI)
         interface.screen = Mock()

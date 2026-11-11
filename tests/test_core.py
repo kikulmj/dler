@@ -477,21 +477,21 @@ class CoreTests(unittest.TestCase):
         with patch.object(core_module.subprocess, "run", lambda *a, **k: unknown):
             self.assertEqual(detect_default_browser({}), None)
 
-    def test_detect_default_browser_falls_back_to_mime_handler(self) -> None:
+    def test_detect_default_browser_resolves_omarchy_wrapper(self) -> None:
         def fake_run(argv, **kwargs):
             del kwargs
             if argv[:2] == ["xdg-settings", "get"]:
                 return subprocess.CompletedProcess(
                     argv, 0, stdout="omarchy-browser.desktop\n"
                 )
-            if argv[:2] == ["xdg-mime", "query"]:
+            if argv[0] == "omarchy-cmd-default-browser":
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout="google-chrome.desktop\n"
+                    argv, 0, stdout="chromium.desktop\n"
                 )
             return subprocess.CompletedProcess(argv, 1, stdout="")
 
         with patch.object(core_module.subprocess, "run", fake_run):
-            self.assertEqual(detect_default_browser({}), "chrome")
+            self.assertEqual(detect_default_browser({}), "chromium")
 
 
     def test_download_queue_completes(self) -> None:

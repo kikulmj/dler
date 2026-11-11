@@ -36,8 +36,8 @@ Debian/Ubuntu, Fedora/RHEL, and openSUSE and installs the runtime dependencies
 automatically. Python source is installed directly, so there is no build step:
 
 ```bash
-tar -xzf dler-0.7.0-source.tar.gz
-cd dler-0.7.0-source
+tar -xzf dler-0.7.1-source.tar.gz
+cd dler-0.7.1-source
 ./install.sh
 dler
 ```
@@ -91,7 +91,9 @@ Its mode label changes automatically:
 
 The footer shows the output directory and `best video/audio` on the left, with
 `/ commands · ? help · ^C quit` on the right. The status area shows only the
-latest message; full history is available through `/log`.
+short form of the latest message. `/log` opens the current session's complete
+log at the newest entry; use the mouse wheel, `PgUp`/`PgDn`, or `Home`/`End`
+to inspect older output.
 
 Typing a URL and pressing `Enter` starts downloading immediately with the
 quality currently selected through `/quality`. A new URL does not open a
@@ -201,9 +203,9 @@ the complete URL remains available to the downloader.
 | `/quit` | Quit |
 
 The command panel contains the ten commands above. `/mode` is retained as a
-hidden compatibility command, and `/log` opens the status history. The yt-dlp
-editor is opened with `!setup`; it shows the active quality, output, and Cookie
-settings above the editable extra arguments.
+hidden compatibility command, and `/log` opens the current session log. The
+yt-dlp editor is opened with `!setup` and edits the raw arguments shared by the
+TUI and CLI.
 
 Use single quotes around paths or URLs containing spaces.
 

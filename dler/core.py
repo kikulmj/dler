@@ -656,12 +656,10 @@ def detect_default_browser(config: dict[str, Any] | None = None) -> str | None:
     if override is not None:
         value = str(override).strip()
         return _normalize_browser_name(value) or value or None
-    probes = (
+    commands = (
         ["xdg-settings", "get", "default-web-browser"],
-        ["xdg-mime", "query", "default", "x-scheme-handler/https"],
-        ["xdg-mime", "query", "default", "text/html"],
     )
-    for command in probes:
+    for command in commands:
         try:
             completed = subprocess.run(
                 command,
@@ -679,6 +677,28 @@ def detect_default_browser(config: dict[str, Any] | None = None) -> str | None:
         browser = _normalize_browser_name(stem)
         if browser:
             return browser
+        if stem == "omarchy-browser":
+            for resolver in (
+                ["omarchy-cmd-default-browser"],
+                ["omarchy-default-browser"],
+            ):
+                try:
+                    resolved = subprocess.run(
+                        resolver,
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                if resolved.returncode != 0:
+                    continue
+                browser = _normalize_browser_name(
+                    resolved.stdout.strip().removesuffix(".desktop")
+                )
+                if browser:
+                    return browser
     return None
 
 

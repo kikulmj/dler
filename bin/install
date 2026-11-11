@@ -6,20 +6,9 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 PKGBUILD_DIR="$PROJECT_DIR/pkgbuild"
 PKGVER="$(sed -n 's/^pkgver=//p' "$PKGBUILD_DIR/PKGBUILD")"
 SOURCE_NAME="dler-$PKGVER"
-TEMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TEMP_DIR"' EXIT
-
-mkdir -p "$TEMP_DIR/$SOURCE_NAME/pkgbuild" "$TEMP_DIR/$SOURCE_NAME/packaging"
-cp -a "$PROJECT_DIR/README.md" "$PROJECT_DIR/LICENSE" \
-    "$TEMP_DIR/$SOURCE_NAME/"
-cp -a "$PROJECT_DIR/examples" "$TEMP_DIR/$SOURCE_NAME/"
-mkdir -p "$TEMP_DIR/$SOURCE_NAME/dler"
-cp -a "$PROJECT_DIR"/dler/*.py "$TEMP_DIR/$SOURCE_NAME/dler/"
-cp -a "$PROJECT_DIR/packaging/dler-launch" "$TEMP_DIR/$SOURCE_NAME/packaging/"
-cp -a "$PKGBUILD_DIR/dler.desktop" "$PKGBUILD_DIR/dler.svg" \
-    "$TEMP_DIR/$SOURCE_NAME/pkgbuild/"
-
-tar -C "$TEMP_DIR" -czf "$PKGBUILD_DIR/$SOURCE_NAME.tar.gz" "$SOURCE_NAME"
+"$PROJECT_DIR/bin/package-source"
+cp "$PROJECT_DIR/dist/$SOURCE_NAME-source.tar.gz" \
+    "$PKGBUILD_DIR/$SOURCE_NAME-source.tar.gz"
 
 cd "$PKGBUILD_DIR"
 makepkg -fsi "$@"

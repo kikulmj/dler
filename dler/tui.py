@@ -181,6 +181,21 @@ def wrap_text(text: str, width: int) -> list[str]:
     return lines or [""]
 
 
+def summarize_error(text: str) -> str:
+    """Return one actionable line while preserving the full error in /log."""
+    lines = [
+        " ".join(line.split())
+        for line in str(text).splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        return "download failed"
+    for line in reversed(lines):
+        if "error" in line.lower():
+            return shorten_url(line.removeprefix("ERROR: ").strip(), 110)
+    return shorten_url(lines[-1], 110)
+
+
 def content_bounds(terminal_width: int) -> tuple[int, int]:
     column_width = min(max(1, terminal_width), CONTENT_MAX_WIDTH)
     return (terminal_width - column_width) // 2, column_width
@@ -299,6 +314,7 @@ class DlerTUI:
         self.spinner_index = 0
         self.help_visible = False
         self.log_visible = False
+        self.log_scroll = 0
         self.seen_statuses: dict[str, str] = {}
         self.colors: dict[str, int] = {}
         self.config = load_config()
@@ -556,12 +572,16 @@ class DlerTUI:
     def _dispatch_key(self, key: int | str) -> None:
         self._ui_dirty = True
         if key == curses.KEY_MOUSE:
-            # Consume terminal wheel/click events so they cannot masquerade as
-            # Up/Down keys and replace the composer with command history.
             try:
-                curses.getmouse()
+                mouse = curses.getmouse()
             except curses.error:
-                pass
+                return
+            if self.log_visible:
+                button_state = int(mouse[4])
+                if button_state & getattr(curses, "BUTTON4_PRESSED", 0):
+                    self.log_scroll += 3
+                elif button_state & getattr(curses, "BUTTON5_PRESSED", 0):
+                    self.log_scroll = max(0, self.log_scroll - 3)
             return
         if key == curses.KEY_RESIZE:
             self._sync_terminal_size()
@@ -570,7 +590,7 @@ class DlerTUI:
             self.help_visible = False
             return
         if self.log_visible:
-            self.log_visible = False
+            self._handle_log_key(key)
             return
         if self.mode == "editor":
             self._handle_editor_key(key)
@@ -642,6 +662,22 @@ class DlerTUI:
         elif key in {"\n", "\r"}:
             count = self.manager.start_all()
             self._log(f"Started {count} pending download(s)")
+
+    def _handle_log_key(self, key: int | str) -> None:
+        if key in {"\x1b", "\t", "q"}:
+            self.log_visible = False
+        elif key in {curses.KEY_UP, "k"}:
+            self.log_scroll += 1
+        elif key in {curses.KEY_DOWN, "j"}:
+            self.log_scroll = max(0, self.log_scroll - 1)
+        elif key == curses.KEY_PPAGE:
+            self.log_scroll += 10
+        elif key == curses.KEY_NPAGE:
+            self.log_scroll = max(0, self.log_scroll - 10)
+        elif key == curses.KEY_HOME:
+            self.log_scroll = 10**9
+        elif key == curses.KEY_END:
+            self.log_scroll = 0
 
     def _set_focus(self, focus: str) -> None:
         if focus != "queue":
@@ -984,6 +1020,7 @@ class DlerTUI:
             self._show_doctor()
         elif command == "/log":
             self.log_visible = True
+            self.log_scroll = 0
         elif command in {"/help", "/h"}:
             self.help_visible = True
         elif command in {"/quit", "/q"}:
@@ -1735,11 +1772,17 @@ class DlerTUI:
         return ""
 
     def _log(self, message: str, style: str = "info") -> None:
-        compact = URL_IN_TEXT_RE.sub(
-            lambda match: shorten_url(match.group(0), 64),
-            str(message),
+        source = str(message)
+        if style != "error":
+            source = URL_IN_TEXT_RE.sub(
+                lambda match: shorten_url(match.group(0), 64),
+                source,
+            )
+        normalized = "\n".join(
+            " ".join(line.split())
+            for line in source.splitlines()
+            if line.strip()
         )
-        normalized = " ".join(compact.split())
         if normalized:
             self.messages.append((normalized, style))
 
@@ -1909,10 +1952,13 @@ class DlerTUI:
             else "dim"
         )
         self._add(y, 2, marker, marker_style)
+        display_message = (
+            summarize_error(message) if style == "error" else message
+        )
         self._add(
             y,
             4,
-            fit_text(message, max(1, width - 6)),
+            fit_text(display_message, max(1, width - 6)),
             "error" if style == "error" else "text",
         )
 
@@ -2053,7 +2099,9 @@ class DlerTUI:
                 )
                 detail_style = selected_dim if selected else "dim"
             elif status == "error":
-                detail = str(task["error"] or "download failed")
+                detail = summarize_error(
+                    str(task["error"] or "download failed")
+                )
                 detail_style = selected_error if selected else "error"
             elif status == "completed":
                 detail = f"completed · size {task.get('size') or '--'}"
@@ -2511,17 +2559,48 @@ class DlerTUI:
         box_height = min(height - 4, 20)
         left = max(1, (width - box_width) // 2)
         top = max(1, (height - box_height) // 2)
+        text_width = max(1, box_width - 6)
+        lines: list[tuple[str, str, str]] = []
+        for message, style in self.messages:
+            first = True
+            for raw_line in message.splitlines() or [message]:
+                for wrapped in wrap_text(raw_line, text_width):
+                    marker = (
+                        "✕"
+                        if style == "error"
+                        else "✓"
+                        if style == "success"
+                        else "·"
+                    )
+                    lines.append(
+                        (marker if first else " ", wrapped, style)
+                    )
+                    first = False
+        visible = max(1, box_height - 2)
+        max_scroll = max(0, len(lines) - visible)
+        self.log_scroll = max(0, min(self.log_scroll, max_scroll))
+        end = len(lines) - self.log_scroll
+        start = max(0, end - visible)
         self._add(top, left, "╭" + "─" * (box_width - 2) + "╮", "dim")
         for row in range(1, box_height - 1):
             self._fill_row(top + row, width, "background")
             self._add(top + row, left, "│", "dim")
             self._add(top + row, left + 1, " " * (box_width - 2), "background")
             self._add(top + row, left + box_width - 1, "│", "dim")
-        self._add(top, left + 2, " LOG · Esc close ", "text", bold=True)
-        visible = box_height - 2
-        history = list(self.messages)[-visible:]
-        for index, (message, style) in enumerate(history):
-            marker = "✕" if style == "error" else "✓" if style == "success" else "·"
+        position = (
+            f"{start + 1}-{end}/{len(lines)}" if lines else "0/0"
+        )
+        self._add(
+            top,
+            left + 2,
+            fit_text(
+                f" LOG {position} · wheel/PgUp older · Esc close ",
+                box_width - 4,
+            ),
+            "text",
+            bold=True,
+        )
+        for index, (marker, line, style) in enumerate(lines[start:end]):
             self._add(
                 top + 1 + index,
                 left + 2,
@@ -2531,7 +2610,7 @@ class DlerTUI:
             self._add(
                 top + 1 + index,
                 left + 4,
-                fit_text(message, max(1, box_width - 6)),
+                line,
                 "error" if style == "error" else "text",
             )
         self._add(

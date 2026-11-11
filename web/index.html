@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="dler 是一个键盘优先的终端下载器。公网页面提供仅用于界面体验的 TUI 模拟器，不会真实下载媒体。"
+    />
+    <meta name="theme-color" content="#e9eef4" />
+    <title>dler · 键盘优先的终端下载器</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#playground">跳到在线体验</a>
+
+    <header class="site-header">
+      <a class="brand" href="#top" aria-label="dler 首页">
+        <span class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </span>
+        <span>dler</span>
+      </a>
+      <nav class="site-nav" aria-label="页面导航">
+        <a href="#playground">在线体验</a>
+        <a href="#demos">视频演示</a>
+        <a href="#workflow">工作流</a>
+        <a href="#run">本地运行</a>
+        <a href="#source">获取源码</a>
+      </nav>
+      <span class="build-badge">TUI · v0.7.1</span>
+    </header>
+
+    <main id="top">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="kicker">真实 TUI，也能在公网先体验</p>
+          <h1 id="hero-title">
+            不用切窗口，<br />
+            URL 进来就<span>排队</span>。
+          </h1>
+          <p class="hero-summary">
+            dler 是一个键盘优先的终端下载器。粘贴链接后读取媒体信息、选择画质，
+            再把它放进持续更新的下载队列。页面中的录屏来自真实 TUI，
+            下方可以直接操作同款界面。
+          </p>
+          <div class="hero-actions">
+            <a class="primary-action" href="#playground">打开在线 TUI</a>
+            <a class="text-action" href="#demos">查看真实录屏</a>
+          </div>
+          <ul class="tech-line" aria-label="主要技术">
+            <li>Python</li>
+            <li>yt-dlp</li>
+            <li>ffmpeg</li>
+            <li>mpv</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="playground" id="playground" aria-labelledby="playground-title">
+        <div class="playground-heading">
+          <div>
+            <p class="kicker">Web TUI 体验</p>
+            <h2 id="playground-title">和本机 dler<br />一样的操作界面。</h2>
+          </div>
+          <p class="playground-notice" id="web-tui-disclaimer" role="note">
+            Web 演示版会模拟 URL 解析和下载进度，但不会连接 yt-dlp，也不会实际下载或保存文件。
+          </p>
+        </div>
+
+        <div class="web-tui-shell">
+          <div class="web-tui-screen">
+            <div class="tui-header">
+              <strong>dler 0.7.1</strong>
+              <span id="tui-activity"><i>●</i> idle</span>
+            </div>
+            <div class="tui-rule" aria-hidden="true"></div>
+
+            <div class="tui-context">
+              <div>
+                <span>URL</span>
+                <strong id="web-tui-context">(none)</strong>
+              </div>
+              <div>
+                <span>Cookie</span>
+                <strong>auto · chromium browser</strong>
+                <i>✓</i>
+              </div>
+              <div>
+                <span>Output</span>
+                <strong>~/Downloads</strong>
+              </div>
+            </div>
+            <div class="tui-rule" aria-hidden="true"></div>
+
+            <div class="tui-content">
+              <div class="tui-list-heading">
+                <strong id="tui-section-title">DOWNLOADS</strong>
+                <span id="web-tui-count">0 total · 0 active</span>
+              </div>
+              <div class="tui-stage">
+                <div class="tui-empty" id="tui-empty">
+                  <strong>No downloads yet</strong>
+                  <span>Paste a URL and press Enter</span>
+                  <div class="tui-empty-commands" aria-label="常用命令">
+                    <button type="button" data-command="/quality">
+                      <code>/quality</code><span>set download quality</span>
+                    </button>
+                    <button type="button" data-command="/import FILE">
+                      <code>/import FILE</code><span>import multiple URLs</span>
+                    </button>
+                    <button type="button" data-command="/output PATH">
+                      <code>/output PATH</code><span>change output directory</span>
+                    </button>
+                    <button type="button" data-command="/cookie">
+                      <code>/cookie</code><span>set cookie file path or clear</span>
+                    </button>
+                    <button type="button" data-command="!setup">
+                      <code>!setup</code><span>configure yt-dlp</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="tui-queue" id="web-tui-queue" hidden></div>
+                <div
+                  class="tui-palette"
+                  id="web-tui-palette"
+                  role="listbox"
+                  aria-label="命令建议"
+                  hidden
+                ></div>
+              </div>
+            </div>
+
+            <div class="tui-rule" aria-hidden="true"></div>
+            <div class="tui-status" aria-live="polite">
+              <span id="tui-status-marker">•</span>
+              <span id="tui-status-message">Ready. Type a URL or /help. Use !cookie and !setup for editors.</span>
+            </div>
+            <form class="tui-composer" id="web-tui-form">
+              <label for="web-tui-input">输入 URL 或命令</label>
+              <span class="tui-prompt" aria-hidden="true">›</span>
+              <span class="tui-input-label">[<span id="tui-input-label">URL</span>]</span>
+              <input
+                id="web-tui-input"
+                type="text"
+                placeholder="Paste a URL, or type / for commands"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                aria-autocomplete="list"
+                aria-controls="web-tui-palette"
+                aria-describedby="web-tui-disclaimer"
+              />
+              <button type="submit">Enter</button>
+            </form>
+            <div class="tui-footer">
+              <span id="tui-footer-left">out ~/Downloads · best video/audio</span>
+              <span>/ commands · ? help · ^C quit</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="demos" id="demos" aria-labelledby="demos-title">
+        <div class="section-heading demo-heading">
+          <div>
+            <p class="kicker">真实终端录屏</p>
+            <h2 id="demos-title">三段真实录屏，<br />直接看它工作。</h2>
+          </div>
+          <p>
+            三段视频均在真实本机终端录制，点击即可播放。它们分别展示下载进行中的队列、
+            斜杠命令操作和路径自动补全。
+          </p>
+        </div>
+
+        <div class="demo-grid">
+          <article class="demo-card">
+            <div class="demo-media">
+              <video
+                controls
+                playsinline
+                preload="metadata"
+                poster="./assets/demo-download.jpg"
+                aria-label="dler 真实下载与队列进度演示"
+              >
+                <source src="./assets/demo-download.mp4" type="video/mp4" />
+                你的浏览器不支持 HTML5 视频播放。
+              </video>
+            </div>
+            <div class="demo-copy">
+              <span>演示 01 · 28 秒</span>
+              <h3>真实下载与实时队列</h3>
+              <p>
+                粘贴链接后开始读取媒体信息，任务进入下载队列，并持续显示进度、速度、
+                剩余时间和成功率。
+              </p>
+            </div>
+          </article>
+
+          <article class="demo-card">
+            <div class="demo-media">
+              <video
+                controls
+                playsinline
+                preload="metadata"
+                poster="./assets/demo-commands.jpg"
+                aria-label="dler 斜杠命令面板操作演示"
+              >
+                <source src="./assets/demo-commands.mp4" type="video/mp4" />
+                你的浏览器不支持 HTML5 视频播放。
+              </video>
+            </div>
+            <div class="demo-copy">
+              <span>演示 02 · 25 秒</span>
+              <h3>斜杠命令与键盘操作</h3>
+              <p>
+                直接输入斜杠打开命令面板，查看每个命令的用途，并用方向键选择、
+                回车执行，也可以继续清理队列任务。
+              </p>
+            </div>
+          </article>
+
+          <article class="demo-card">
+            <div class="demo-media">
+              <video
+                controls
+                playsinline
+                preload="metadata"
+                poster="./assets/demo-import.jpg"
+                aria-label="dler 路径输入与目录补全演示"
+              >
+                <source src="./assets/demo-import.mp4" type="video/mp4" />
+                你的浏览器不支持 HTML5 视频播放。
+              </video>
+            </div>
+            <div class="demo-copy">
+              <span>演示 03 · 17 秒</span>
+              <h3>路径预览与目录补全</h3>
+              <p>
+                输入 `/import` 或输出路径时，界面会列出可访问目录。按 Tab 或方向键选择，
+                不必记住完整路径。
+              </p>
+            </div>
+          </article>
+        </div>
+
+        <p class="demo-note">
+          录屏只使用公开演示链接。真实完整操作仍依赖用户本机的
+          <code>yt-dlp</code>、<code>ffmpeg</code> 和 <code>mpv</code>。
+        </p>
+      </section>
+
+      <section class="workflow" id="workflow" aria-labelledby="workflow-title">
+        <div class="workflow-heading">
+          <p class="kicker">三个连续动作</p>
+          <h2 id="workflow-title">输入之后，视线不用离开终端。</h2>
+        </div>
+        <ol class="workflow-list">
+          <li>
+            <span>01</span>
+            <div>
+              <h3>粘贴 URL</h3>
+              <p>视频、音频和播放列表链接共用同一个输入框。粘贴后自动开始读取元数据。</p>
+            </div>
+          </li>
+          <li>
+            <span>02</span>
+            <div>
+              <h3>确认格式</h3>
+              <p>最佳视频、1080p、720p 和仅音频等选项排列在同一屏，键盘即可切换。</p>
+            </div>
+          </li>
+          <li>
+            <span>03</span>
+            <div>
+              <h3>交给队列</h3>
+              <p>每个任务独立显示速度、剩余时间、失败原因。播放、停止、重试和删除都在队列中完成。</p>
+            </div>
+          </li>
+        </ol>
+      </section>
+
+      <section class="run" id="run" aria-labelledby="run-title">
+        <div class="run-copy">
+          <p class="kicker">在本机运行完整版本</p>
+          <h2 id="run-title">安装之后，下载仍在你的终端里完成。</h2>
+          <p>
+            完整功能依赖 <code>yt-dlp</code>、<code>ffmpeg</code>、<code>mpv</code>
+            和本地文件系统。安装后可以从项目目录启动 TUI，使用本地 Cookie、输出目录和
+            yt-dlp 能力完成完整工作流。
+          </p>
+        </div>
+        <div class="run-terminal" aria-label="本地运行命令">
+          <div class="run-terminal-head">
+            <span>在项目目录运行</span>
+            <button type="button" id="copy-command">复制命令</button>
+          </div>
+          <pre><code><span class="prompt">$</span> ./bin/run
+<span class="prompt">$</span> ./bin/run "https://example.com/video"
+<span class="prompt">$</span> ./bin/run --help</code></pre>
+          <p>
+            需要 Python 3.11+、yt-dlp、mpv 和 ffmpeg。依赖检查可运行
+            <code>./bin/run doctor</code>。
+          </p>
+        </div>
+
+        <div class="source-access" id="source">
+          <div class="source-intro">
+            <p class="guide-label">获取源码</p>
+            <h3>源码通过邮件申请获取。</h3>
+            <p>
+              按主办方要求，公网作品页不提供代码仓库或源码下载链接。
+              如需核验实现、测试或运行方式，请发邮件说明用途，我会通过邮件提供源码。
+              源码包内含安装脚本，解压后运行 <code>./install.sh</code> 即可自动安装依赖并直接使用，无需构建。
+            </p>
+            <div class="source-actions">
+              <a href="mailto:2652077656@qq.com?subject=dler%20%E6%BA%90%E7%A0%81%E7%94%B3%E8%AF%B7">
+                邮件申请源码
+              </a>
+            </div>
+          </div>
+          <div class="source-request">
+            <div class="source-block-head">
+              <span>邮件申请方式</span>
+              <span>SOURCE ACCESS</span>
+            </div>
+            <ol>
+              <li><span>收件人</span><a href="mailto:2652077656@qq.com">2652077656@qq.com</a></li>
+              <li><span>邮件主题</span><code>dler 源码申请</code></li>
+              <li><span>邮件内容</span><p>请说明使用目的，例如作品核验、技术交流或复现测试。</p></li>
+              <li><span>安装源码包</span><code>tar -xzf dler-0.7.1-source.tar.gz && cd dler-0.7.1-source && ./install.sh</code></li>
+            </ol>
+          </div>
+          <div class="source-contact">
+            <span>联系作者</span>
+            <strong>刘俊风</strong>
+            <a href="mailto:2652077656@qq.com">2652077656@qq.com</a>
+            <p>源码获取、使用问题或项目合作，请通过邮件联系。公网页面不会自动发送邮件。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div>
+        <strong>dler</strong>
+        <span>一个键盘优先的下载工作台</span>
+      </div>
+      <span>2026 Qoder 高校创造力大赛作品</span>
+    </footer>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="./app.js"></script>
+  </body>
+</html>
