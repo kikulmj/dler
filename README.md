@@ -36,8 +36,8 @@ Debian/Ubuntu, Fedora/RHEL, and openSUSE and installs the runtime dependencies
 automatically. Python source is installed directly, so there is no build step:
 
 ```bash
-tar -xzf dler-0.7.1-source.tar.gz
-cd dler-0.7.1-source
+tar -xzf dler-0.7.2-source.tar.gz
+cd dler-0.7.2-source
 ./install.sh
 dler
 ```
@@ -109,8 +109,8 @@ you type, including close-match corrections for common typos. Press `Tab` to
 accept a path suggestion, then `Enter` to execute the command.
 
 Use `Up` / `Down` for command history, `Tab` to complete commands and paths,
-`Ctrl+V` to paste, `Esc` to clear the composer, and `Ctrl+Q` to quit. Mouse
-wheel events are ignored so scrolling cannot replace the composer text.
+`Ctrl+V` to paste, `Esc` to clear the composer, and `Ctrl+Q` to quit. The mouse
+wheel scrolls the download list without stealing composer input.
 
 ### Download Modes
 
@@ -148,10 +148,18 @@ keys:
 | `Enter` | Start all pending items |
 | `Esc` / `Tab` / `q` | Back to the composer |
 
-The queue follows the first active or paused item, so completed items in a
-100-item batch cannot hide current work. Pressing `↑` or `↓` switches to manual
-inspection; leaving the queue restores automatic following. `Space` and `a`
-remain available as compatibility keys for pausing.
+The main view has three stacked sections: `ACTIVE` (downloading or paused),
+`QUEUED` (waiting), and `DONE` (finished). Each section has its own header and
+count, with a blank gap row between sections. Only `ACTIVE` rows show a
+progress bar; queued and finished rows use a plain detail line. Active rows stay
+pinned, queued work gets the remaining space, and DONE stays at the bottom
+instead of mixing finished items into the active list.
+Hover a section and use the mouse wheel to scroll that section into view
+without entering queue mode; `Up` / `Down` still edit command history. Inside
+the queue, the view follows the first active or paused item so completed items
+in a 100-item batch cannot hide current work. Pressing `↑` or `↓` switches to
+manual inspection; leaving the queue restores automatic following. `Space` and
+`a` remain available as compatibility keys for pausing.
 
 ### Cookies
 
@@ -195,6 +203,7 @@ the complete URL remains available to the downloader.
 | `/cookie clear` | Remove the saved Cookie path (browser auto resumes) |
 | `/output PATH` | Change the download directory |
 | `/import FILE` | Import a URL-list text file |
+| `/resume` | Pick a past TUI session and resume its unfinished downloads |
 | `/quality [NAME]` | Choose video/audio quality; defaults to best video/audio |
 | `/queue` | Focus the queue (same as `Tab`) |
 | `/clear` | Clear completed, failed, and cancelled downloads |
@@ -203,8 +212,10 @@ the complete URL remains available to the downloader.
 | `/help` | Show the complete command reference |
 | `/quit` | Quit |
 
-The command panel contains the ten commands above. `/mode` is retained as a
-hidden compatibility command, and `/log` opens the current session log. The
+The command panel contains the eleven commands above. `/mode` is retained as a
+hidden compatibility command, and `/log` opens the current session log.
+Each TUI run saves its queue to `~/.local/state/dler/sessions/`, so `/resume`
+can list recent sessions and continue their unfinished downloads. The
 yt-dlp editor is opened with `!setup` and edits the raw arguments shared by the
 TUI and CLI.
 

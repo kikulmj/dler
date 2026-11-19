@@ -24,7 +24,9 @@ from dler.core import (
     fetch_info,
     format_ytdlp_args,
     format_seconds,
+    format_size,
     guess_download_kind,
+    list_sessions,
     load_config,
     parse_ytdlp_args_text,
     parse_progress,
@@ -38,6 +40,7 @@ from dler.core import (
     resolve_mode,
     resolve_output_dir,
     save_config,
+    session_task_counts,
     shorten_url,
     ytdlp_config_path,
 )
@@ -49,7 +52,7 @@ case " $* " in
     printf '%s\\n' "fake-yt-dlp 1.0"
     ;;
   *" --dump-single-json "*)
-    printf '%s\\n' '{"id":"abc123","title":"Test video","uploader":"Tester","duration":83,"webpage_url":"https://example.com/video","extractor_key":"Example","formats":[{"format_id":"1"},{"format_id":"2"}]}'
+    printf '%s\\n' '{"id":"abc123","title":"Test video","uploader":"Tester","duration":83,"webpage_url":"https://example.com/video","extractor_key":"Example","filesize":1048576,"formats":[{"format_id":"1"},{"format_id":"2"}]}'
     ;;
   *)
     printf '%s\\n' '[download]   5.0% of 1MiB at 1.0MiB/s ETA 00:10'
@@ -66,6 +69,20 @@ case " $* " in
     ;;
 esac
 exec sleep 30
+"""
+
+SPARSE_SIZE_YTDLP = """#!/bin/sh
+case " $* " in
+  *" --dump-single-json "*)
+    printf '%s\\n' '{"title":"Sparse size"}'
+    ;;
+  *)
+    printf '%s\\n' '[download]   5.0% of 2MiB at 1.0MiB/s ETA 00:10'
+    printf '%s\\n' '[download]   9.0% at 2.0MiB/s ETA 00:08'
+    printf '%s\\n' '[download] 100% in 00:01'
+    ;;
+esac
+exit 0
 """
 
 
@@ -104,6 +121,9 @@ class CoreTests(unittest.TestCase):
             ),
             (42.5, "2MiB/s", "00:30", "1.25GiB"),
         )
+        self.assertEqual(format_size(0), "0B")
+        self.assertEqual(format_size(1536), "1.50KiB")
+        self.assertEqual(format_size(1048576), "1.00MiB")
 
     def test_audio_url_detection(self) -> None:
         self.assertEqual(
@@ -215,6 +235,7 @@ class CoreTests(unittest.TestCase):
                 "duration": 83,
                 "webpage_url": "https://example.com/video",
                 "extractor_key": "Example",
+                "filesize": 1048576,
                 "formats": [{}, {}],
             }
         )
@@ -222,6 +243,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(media.uploader, "Channel")
         self.assertEqual(media.duration, "1:23")
         self.assertEqual(media.format_count, 2)
+        self.assertEqual(media.size, "1.00MiB")
 
     def test_fetch_info_uses_ytdlp_json(self) -> None:
         media = fetch_info(
@@ -231,6 +253,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(media.title, "Test video")
         self.assertEqual(media.duration, "1:23")
         self.assertEqual(media.format_count, 2)
+        self.assertEqual(media.size, "1.00MiB")
 
     def test_cookie_path_persists_in_xdg_config(self) -> None:
         cookie_file = self.root / "cookies.txt"
@@ -541,6 +564,61 @@ class CoreTests(unittest.TestCase):
         self.assertGreater(changes, 0)
         self.assertEqual(manager.active_count(), 0)
 
+    def test_queued_titles_resolve_in_background(self) -> None:
+        manager = DownloadManager(
+            output_dir=self.root,
+            ytdlp=str(self.fake_ytdlp),
+            resolve_titles=True,
+        )
+        try:
+            manager.add(
+                "https://example.com/video", "https://example.com/video"
+            )
+            deadline = time.time() + 5
+            title = ""
+            size = ""
+            while time.time() < deadline:
+                task = manager.snapshot()[0]
+                title = task["title"]
+                size = task["size"]
+                if title == "Test video" and size:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(title, "Test video")
+            self.assertEqual(size, "~1.00MiB")
+        finally:
+            manager.close()
+
+    def test_download_keeps_size_when_progress_line_omits_it(self) -> None:
+        sparse = self.root / "sparse-yt-dlp"
+        self._write_executable(sparse, SPARSE_SIZE_YTDLP)
+        manager = DownloadManager(output_dir=self.root, ytdlp=str(sparse))
+        manager.download("https://example.com/video", "Sparse size")
+        self.assertTrue(manager.wait_for_idle(3))
+        task = manager.snapshot()[0]
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual(task["size"], "2MiB")
+
+    def test_session_persists_and_restores_size(self) -> None:
+        session_root = self.root / "size-sessions"
+        manager = DownloadManager(
+            output_dir=self.root,
+            ytdlp=str(self.fake_ytdlp),
+            session_dir=session_root,
+        )
+        manager.download("https://example.com/video", "Test video")
+        self.assertTrue(manager.wait_for_idle(3))
+        sessions = list_sessions(session_root)
+        self.assertEqual(sessions[0]["tasks"][0]["size"], "1MiB")
+
+        restored = DownloadManager(
+            output_dir=self.root, ytdlp=str(self.fake_ytdlp)
+        )
+        restored.restore_session(sessions[0]["tasks"], auto_start=False)
+        task = restored.snapshot()[0]
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual(task["size"], "1MiB")
+
     def test_cancel_does_not_leave_active_process(self) -> None:
         slow = self.root / "slow-yt-dlp"
         self._write_executable(slow, SLEEP_YTDLP)
@@ -706,6 +784,59 @@ class CoreTests(unittest.TestCase):
             [task["id"] for task in manager.snapshot()],
             [pending],
         )
+
+    def test_session_persistence_lists_previous_sessions(self) -> None:
+        session_root = self.root / "sessions"
+        manager = DownloadManager(
+            output_dir=self.root,
+            ytdlp=str(self.fake_ytdlp),
+            session_dir=session_root,
+        )
+        manager.add("https://example.com/one", "One")
+        manager.add("https://example.com/two", "Two", kind="audio")
+
+        sessions = list_sessions(session_root)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(
+            [task["url"] for task in sessions[0]["tasks"]],
+            ["https://example.com/one", "https://example.com/two"],
+        )
+        self.assertEqual(session_task_counts(sessions[0]), (2, 0))
+        self.assertEqual(
+            list_sessions(session_root, exclude_id=manager.session_id),
+            [],
+        )
+
+    def test_empty_session_is_not_persisted(self) -> None:
+        session_root = self.root / "empty-sessions"
+        manager = DownloadManager(
+            output_dir=self.root,
+            ytdlp=str(self.fake_ytdlp),
+            session_dir=session_root,
+        )
+        manager.close()
+        self.assertEqual(list_sessions(session_root), [])
+
+    def test_restore_session_shows_finished_and_skips_duplicates(self) -> None:
+        manager = DownloadManager(output_dir=self.root, ytdlp=str(self.fake_ytdlp))
+        manager.add("https://example.com/existing", "Existing")
+        records = [
+            {"url": "https://example.com/done", "status": "completed"},
+            {"url": "https://example.com/existing", "status": "paused"},
+            {"url": "https://example.com/resume", "status": "downloading"},
+            {"url": "https://example.com/failed", "status": "error", "error": "boom"},
+            {"url": "https://example.com/queued", "status": "queued"},
+        ]
+        restored, finished, duplicates = manager.restore_session(
+            records, auto_start=False
+        )
+        self.assertEqual((restored, finished, duplicates), (4, 1, 1))
+        tasks = {task["url"]: task for task in manager.snapshot()}
+        self.assertEqual(tasks["https://example.com/done"]["status"], "completed")
+        self.assertEqual(tasks["https://example.com/done"]["progress"], 100.0)
+        self.assertEqual(tasks["https://example.com/resume"]["status"], "pending")
+        self.assertEqual(tasks["https://example.com/failed"]["status"], "error")
+        self.assertEqual(tasks["https://example.com/queued"]["status"], "pending")
 
 
 if __name__ == "__main__":

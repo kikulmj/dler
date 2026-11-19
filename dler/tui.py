@@ -36,6 +36,7 @@ from .core import (
     fetch_info,
     format_ytdlp_args,
     inspect_cookie_text,
+    list_sessions,
     load_config,
     normalize_url,
     parse_ytdlp_args_text,
@@ -47,6 +48,8 @@ from .core import (
     resolve_mode,
     resolve_output_dir,
     save_config,
+    session_task_counts,
+    sessions_dir,
     shorten_url,
     ytdlp_config_path,
 )
@@ -66,6 +69,7 @@ SLASH_COMMANDS = {
     "/cookie": "set cookie file path or clear",
     "/output": "set download directory",
     "/import": "import multiple URLs from a text file",
+    "/resume": "pick a past session and resume its downloads",
     "/quality": "set download quality",
     "/queue": "select downloads; p play · s stop · d delete · r retry",
     "/clear": "clear finished queue items",
@@ -109,6 +113,13 @@ MIN_UI_WIDTH = 60
 MIN_UI_HEIGHT = 20
 ESCAPE_DELAY_MS = 25
 URL_IN_TEXT_RE = re.compile(r"https?://[^\s)]+")
+
+
+def session_label(session: dict[str, Any]) -> str:
+    created = session.get("created_at")
+    if isinstance(created, (int, float)):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(created))
+    return str(session.get("id") or "session")
 
 
 def cell_width(character: str) -> int:
@@ -228,6 +239,67 @@ def progress_segments(progress: float, width: int) -> tuple[str, str]:
     return "━" * (done_cells - 1) + "╸", "─" * (width - done_cells)
 
 
+ACTIVE_QUEUE_STATUSES = frozenset(
+    {"starting", "downloading", "paused", "cancelling"}
+)
+FINISHED_QUEUE_STATUSES = frozenset({"completed", "cancelled"})
+
+
+def main_view_sections(
+    tasks: list[dict[str, Any]],
+) -> tuple[list[int], list[int], list[int]]:
+    """Return active, queued, and finished index lists."""
+    active: list[int] = []
+    queued: list[int] = []
+    done: list[int] = []
+    for index, task in enumerate(tasks):
+        status = task["status"]
+        if status in ACTIVE_QUEUE_STATUSES:
+            active.append(index)
+        elif status in FINISHED_QUEUE_STATUSES:
+            done.append(index)
+        else:
+            queued.append(index)
+    return active, queued, done
+
+
+def allocate_sections(
+    active: int,
+    queued: int,
+    done: int,
+    item_rows: int,
+) -> tuple[int, int, int]:
+    """Split item capacity between sections, keeping ACTIVE fully visible."""
+    counts = [active, queued, done]
+    nonempty = [index for index, count in enumerate(counts) if count > 0]
+    alloc = [0, 0, 0]
+    if not nonempty or item_rows <= 0:
+        return (0, 0, 0)
+    item_rows = min(item_rows, sum(counts))
+    for index in (0, 1, 2):
+        if index in nonempty and item_rows > 0:
+            alloc[index] = 1
+            item_rows -= 1
+    spare = min(active - alloc[0], item_rows)
+    alloc[0] += spare
+    item_rows -= spare
+    done_target = max(1, (sum(alloc) + item_rows) // 4)
+    spare = min(done - alloc[2], max(0, done_target - alloc[2]), item_rows)
+    alloc[2] += spare
+    item_rows -= spare
+    spare = min(queued - alloc[1], item_rows)
+    alloc[1] += spare
+    item_rows -= spare
+    spare = min(done - alloc[2], item_rows)
+    alloc[2] += spare
+    item_rows -= spare
+    for index in (1, 0):
+        spare = min(counts[index] - alloc[index], item_rows)
+        alloc[index] += spare
+        item_rows -= spare
+    return (alloc[0], alloc[1], alloc[2])
+
+
 def queue_window(
     tasks: list[dict[str, Any]],
     selected: int,
@@ -330,6 +402,11 @@ class DlerTUI:
         self.help_visible = False
         self.log_visible = False
         self.log_scroll = 0
+        self.sessions_visible = False
+        self.sessions: list[dict[str, Any]] = []
+        self.session_index = 0
+        self.section_bounds: list[tuple[str, int, int]] = []
+        self.wheel_section = ""
         self.seen_statuses: dict[str, str] = {}
         self.colors: dict[str, int] = {}
         self.config = load_config()
@@ -360,6 +437,8 @@ class DlerTUI:
             browser_cookie=self.browser_cookie,
             extra_ytdlp_args=self.extra_ytdlp_args,
             on_change=lambda: self.events.put(("refresh", None)),
+            session_dir=sessions_dir(),
+            resolve_titles=True,
         )
         self._ensure_ytdlp_args_file()
 
@@ -395,15 +474,19 @@ class DlerTUI:
                     task_url, payload = payload
                     if isinstance(payload, MediaInfo):
                         self.info = payload
-                        self.manager.update_title(str(task_url), payload.title)
+                        self.manager.update_title(
+                            str(task_url), payload.title, payload.size
+                        )
                     else:
                         self._log(str(payload), "error")
                     self._ui_dirty = True
                 elif event == "refresh":
                     self._ui_dirty = True
                 elif event == "task_title":
-                    task_url, title = payload
-                    self.manager.update_title(str(task_url), str(title))
+                    task_url, title, size = payload
+                    self.manager.update_title(
+                        str(task_url), str(title), str(size)
+                    )
                     self._ui_dirty = True
             self._poll_tasks()
             delay = 0.12 if self.manager.active_count() else 0.25
@@ -591,15 +674,27 @@ class DlerTUI:
                 mouse = curses.getmouse()
             except curses.error:
                 return
+            button_state = int(mouse[4])
             if self.log_visible:
-                button_state = int(mouse[4])
                 if button_state & getattr(curses, "BUTTON4_PRESSED", 0):
                     self.log_scroll += 3
                 elif button_state & getattr(curses, "BUTTON5_PRESSED", 0):
                     self.log_scroll = max(0, self.log_scroll - 3)
+            elif not getattr(self, "help_visible", False) and not getattr(
+                self, "sessions_visible", False
+            ):
+                if button_state & getattr(curses, "BUTTON4_PRESSED", 0):
+                    self._select_wheel_section(int(mouse[2]))
+                    self._scroll_queue(-1)
+                elif button_state & getattr(curses, "BUTTON5_PRESSED", 0):
+                    self._select_wheel_section(int(mouse[2]))
+                    self._scroll_queue(1)
             return
         if key == curses.KEY_RESIZE:
             self._sync_terminal_size()
+            return
+        if self.sessions_visible:
+            self._handle_sessions_key(key)
             return
         if self.help_visible:
             self.help_visible = False
@@ -613,6 +708,42 @@ class DlerTUI:
             self._handle_queue_key(key)
         else:
             self._handle_composer_key(key)
+
+    def _select_wheel_section(self, y: int) -> None:
+        for label, first, last in getattr(self, "section_bounds", []):
+            if first <= y <= last:
+                self.wheel_section = label
+                return
+
+    def _scroll_queue(self, delta: int) -> None:
+        tasks = self.manager.snapshot()
+        if not tasks:
+            return
+        if self.focus == "queue":
+            indices = list(range(len(tasks)))
+        else:
+            active, queued, done = main_view_sections(tasks)
+            sections = {
+                "ACTIVE": active,
+                "QUEUED": queued,
+                "DONE": done,
+            }
+            indices = (
+                sections.get(self.wheel_section)
+                or queued
+                or active
+                or done
+            )
+        if not indices:
+            return
+        self.queue_follow = False
+        position = (
+            indices.index(self.selected)
+            if self.selected in indices
+            else len(indices) - 1
+        )
+        position = max(0, min(len(indices) - 1, position + delta))
+        self.selected = indices[position]
 
     def _handle_queue_key(self, key: int | str) -> None:
         if key in {"\x11", "\x03"}:
@@ -1020,6 +1151,8 @@ class DlerTUI:
                 self._import_url_file(Path(argument).expanduser())
             else:
                 self._log("Usage: /import FILE", "warning")
+        elif command == "/resume":
+            self._open_sessions()
         elif command in {"/quality", "/mode"}:
             self._configure_quality(argument)
         elif command == "/queue":
@@ -1042,6 +1175,61 @@ class DlerTUI:
             self._request_quit()
         else:
             self._log(f"Unknown command: {command}", "error")
+
+    def _open_sessions(self) -> None:
+        try:
+            sessions = list_sessions(exclude_id=self.manager.session_id)
+        except OSError as error:
+            self._log(f"Could not read sessions: {error}", "error")
+            return
+        if not sessions:
+            self._log("No past sessions found", "warning")
+            return
+        self.sessions = sessions
+        self.session_index = 0
+        self.sessions_visible = True
+
+    def _handle_sessions_key(self, key: int | str) -> None:
+        if key in {"\x1b", "\x03", "\x11"}:
+            self.sessions_visible = False
+            return
+        if key in {curses.KEY_UP, "k"}:
+            self.session_index = max(0, self.session_index - 1)
+            return
+        if key in {curses.KEY_DOWN, "j"}:
+            self.session_index = min(
+                len(self.sessions) - 1, self.session_index + 1
+            )
+            return
+        if isinstance(key, str) and key.isdigit():
+            index = int(key) - 1
+            if 0 <= index < len(self.sessions):
+                self._resume_session(self.sessions[index])
+            return
+        if key in {"\n", "\r", curses.KEY_ENTER} and self.sessions:
+            self._resume_session(self.sessions[self.session_index])
+
+    def _resume_session(self, session: dict[str, Any]) -> None:
+        self.sessions_visible = False
+        tasks = session.get("tasks")
+        records = tasks if isinstance(tasks, list) else []
+        restored, finished, duplicates = self.manager.restore_session(records)
+        label = session_label(session)
+        if restored:
+            unfinished = restored - finished
+            detail = f", {unfinished} unfinished" if unfinished else ""
+            self._log(
+                f"Restored {restored} download(s) from {label}{detail}",
+                "success",
+            )
+            self.selected = max(0, len(self.manager.snapshot()) - 1)
+            self.queue_follow = True
+        elif duplicates:
+            self._log(f"{label} is already in the queue", "warning")
+        elif finished:
+            self._log(f"{label} has no unfinished downloads", "warning")
+        else:
+            self._log(f"{label} has no downloads to resume", "warning")
 
     def _configure_quality(self, argument: str) -> None:
         if not argument:
@@ -1242,7 +1430,7 @@ class DlerTUI:
                     )
                 except Exception:
                     continue
-                self.events.put(("task_title", (url, info.title)))
+                self.events.put(("task_title", (url, info.title, info.size)))
 
         threading.Thread(
             target=worker,
@@ -1844,6 +2032,8 @@ class DlerTUI:
                     self._draw_help(height, column_width)
                 if self.log_visible:
                     self._draw_log(height, column_width)
+                if self.sessions_visible:
+                    self._draw_sessions(height, column_width)
                 self._position_cursor(height, column_width)
             self._ui_dirty = False
             self.screen.refresh()
@@ -1992,20 +2182,23 @@ class DlerTUI:
         self.selected = max(0, min(self.selected, len(tasks) - 1))
         body_top = top + 2
         visible_count = max(1, (bottom - body_top) // 2)
+        header = "QUEUE" if queue_mode else "DOWNLOADS"
+        self._add(top, 2, header, "text", bold=True)
+
+        if not queue_mode:
+            self._draw_sections(tasks, top, bottom, width)
+            return
+
         start, self.selected = queue_window(
             tasks,
             self.selected,
             visible_count,
             self.queue_follow,
         )
-
-        header = "QUEUE" if queue_mode else "DOWNLOADS"
-        self._add(top, 2, header, "text", bold=True)
         stats = f"{len(tasks)} total · {self.manager.active_count()} active"
-        if queue_mode:
-            stats += f" · selected {self.selected + 1}"
+        stats += f" · selected {self.selected + 1}"
         hidden_above = start
-        hidden_below = len(tasks) - (start + len(tasks[start : start + visible_count]))
+        hidden_below = max(0, len(tasks) - start - visible_count)
         if hidden_above:
             stats += f" · ↑{hidden_above}"
         if hidden_below:
@@ -2016,87 +2209,195 @@ class DlerTUI:
             stats,
             "dim",
         )
-        if queue_mode:
-            self._draw_queue_keys(top + 1, width)
+        self._draw_queue_keys(top + 1, width)
         # TODO: Per-row dynamic key hints are intentionally undecided.
-        for index, task in enumerate(tasks[start : start + visible_count]):
-            absolute = start + index
-            row = body_top + index * 2
+        for offset, absolute in enumerate(
+            range(start, min(start + visible_count, len(tasks)))
+        ):
+            row = body_top + offset * 2
             if row + 1 >= bottom:
                 break
-            status = str(task["status"])
-            progress = float(task["progress"])
-            selected = queue_row_selected(queue_mode, absolute, self.selected)
-            selected_bg = "selection_queue" if queue_mode else "selection"
-            selected_dim = (
-                "selection_queue_dim" if queue_mode else "selection_dim"
-            )
-            selected_error = (
-                "error_queue_selection" if queue_mode else "error_selection"
-            )
-            selected_success = (
-                "success_queue_selection" if queue_mode else "success_selection"
-            )
-            selected_todo = (
-                "progress_todo_queue" if queue_mode else "progress_todo_selection"
-            )
-            selected_accent = (
-                "selection_queue_accent" if queue_mode else "selection_accent"
-            )
-            if selected:
-                self._fill_row(row, width, selected_bg)
-                self._fill_row(row + 1, width, selected_bg)
-                self._add(row, 0, "▌", selected_accent)
-                self._add(row + 1, 0, "▌", selected_accent)
-            if status == "completed":
-                marker, marker_style = "✓", "success"
-            elif status == "error":
-                marker, marker_style = "✕", "error"
-            elif status == "paused":
-                marker, marker_style = "Ⅱ", "dim"
-            elif status in {"starting", "downloading"}:
-                marker, marker_style = "↓", "dim"
+            self._draw_task_row(tasks, absolute, row, width, queue_mode=True)
+
+    def _draw_sections(
+        self,
+        tasks: list[dict[str, Any]],
+        top: int,
+        bottom: int,
+        width: int,
+    ) -> None:
+        body_top = top + 2
+        active, queued, done = main_view_sections(tasks)
+        preferred = queued or active or done
+        all_indices = active + queued + done
+        if self.queue_follow or self.selected not in all_indices:
+            self.selected = preferred[-1] if preferred else 0
+        stats = (
+            f"{len(tasks)} total · {len(active)} active"
+            f" · {len(queued)} queued · {len(done)} done"
+        )
+        self._add(
+            top,
+            max(2, width - display_width(stats) - 2),
+            stats,
+            "dim",
+        )
+        hint = "wheel: hover a section · Tab queue"
+        self._add(
+            top + 1,
+            max(2, width - display_width(hint) - 2),
+            hint,
+            "dim",
+        )
+        sections = (
+            ("ACTIVE", active, "accent"),
+            ("QUEUED", queued, "text"),
+            ("DONE", done, "dim"),
+        )
+        visible = [section for section in sections if section[1]]
+        overhead = len(visible) + max(0, len(visible) - 1)
+        capacity = max(0, (bottom - body_top - overhead) // 2)
+        alloc = allocate_sections(
+            len(active),
+            len(queued),
+            len(done),
+            capacity,
+        )
+        self.section_bounds = []
+        row = body_top
+        drawn = 0
+        for (label, indices, style), limit in zip(sections, alloc):
+            if not indices or limit <= 0 or row >= bottom:
+                continue
+            if drawn:
+                row += 1
+            if row >= bottom:
+                break
+            drawn += 1
+            header_row = row
+            self._draw_section_header(row, width, label, len(indices), style)
+            row += 1
+            if self.selected in indices:
+                start = indices.index(self.selected) - limit + 1
             else:
-                marker, marker_style = "○", "dim"
-            if selected:
-                if marker_style == "success":
-                    marker_style = selected_success
-                elif marker_style == "error":
-                    marker_style = selected_error
-                else:
-                    marker_style = selected_dim
-            self._add(row, 2, marker, marker_style)
-            if status == "downloading":
-                suffix = f"{progress:3.0f}%"
-            elif status == "completed":
-                suffix = "done"
-            elif status == "error":
-                suffix = "failed"
-            elif status == "paused":
-                suffix = "paused"
-            else:
-                suffix = "queued"
-            suffix_x = max(8, width - display_width(suffix) - 2)
-            title_width = max(1, suffix_x - 5)
-            raw_title = str(task["title"])
-            displayed_title = (
-                shorten_url(raw_title, max(24, title_width))
-                if raw_title.startswith(("http://", "https://"))
-                else raw_title
-            )
-            title = fit_text(displayed_title, title_width)
+                start = len(indices) - limit
+            start = max(0, min(start, len(indices) - limit))
+            last_row = header_row
+            for absolute in indices[start : start + limit]:
+                if row + 1 >= bottom:
+                    break
+                self._draw_task_row(
+                    tasks,
+                    absolute,
+                    row,
+                    width,
+                    queue_mode=False,
+                    active_bars=True,
+                )
+                last_row = row + 1
+                row += 2
+            self.section_bounds.append((label, header_row, last_row))
+
+    def _draw_section_header(
+        self,
+        row: int,
+        width: int,
+        label: str,
+        count: int,
+        style: str,
+    ) -> None:
+        text = f"{label} · {count}"
+        self._add(row, 2, text, style, bold=True)
+        rule_start = 2 + display_width(text) + 2
+        if rule_start < width - 2:
             self._add(
                 row,
-                4,
-                title,
-                selected_bg if selected else "text",
+                rule_start,
+                "─" * (width - rule_start - 2),
+                "rule",
             )
-            self._add(
-                row,
-                suffix_x,
-                suffix,
-                selected_dim if selected else "dim",
-            )
+
+    def _draw_task_row(
+        self,
+        tasks: list[dict[str, Any]],
+        absolute: int,
+        row: int,
+        width: int,
+        *,
+        queue_mode: bool,
+        active_bars: bool = False,
+    ) -> None:
+        task = tasks[absolute]
+        status = str(task["status"])
+        progress = float(task["progress"])
+        selected = absolute == self.selected
+        selected_bg = "selection_queue" if queue_mode else "selection"
+        selected_dim = "selection_queue_dim" if queue_mode else "selection_dim"
+        selected_error = (
+            "error_queue_selection" if queue_mode else "error_selection"
+        )
+        selected_success = (
+            "success_queue_selection" if queue_mode else "success_selection"
+        )
+        selected_accent = (
+            "selection_queue_accent" if queue_mode else "selection_accent"
+        )
+        if selected:
+            self._fill_row(row, width, selected_bg)
+            self._fill_row(row + 1, width, selected_bg)
+            self._add(row, 0, "▌", selected_accent)
+            self._add(row + 1, 0, "▌", selected_accent)
+        if status == "completed":
+            marker, marker_style = "✓", "success"
+        elif status == "error":
+            marker, marker_style = "✕", "error"
+        elif status == "paused":
+            marker, marker_style = "Ⅱ", "dim"
+        elif status in {"starting", "downloading"}:
+            marker, marker_style = "↓", "dim"
+        else:
+            marker, marker_style = "○", "dim"
+        if selected:
+            if marker_style == "success":
+                marker_style = selected_success
+            elif marker_style == "error":
+                marker_style = selected_error
+            else:
+                marker_style = selected_dim
+        self._add(row, 2, marker, marker_style)
+        if status == "downloading":
+            suffix = f"{progress:3.0f}%"
+        elif status == "completed":
+            suffix = "done"
+        elif status == "error":
+            suffix = "failed"
+        elif status == "paused":
+            suffix = "paused"
+        else:
+            suffix = "queued"
+        suffix_x = max(8, width - display_width(suffix) - 2)
+        title_width = max(1, suffix_x - 5)
+        raw_title = str(task["title"])
+        displayed_title = (
+            shorten_url(raw_title, max(24, title_width))
+            if raw_title.startswith(("http://", "https://"))
+            else raw_title
+        )
+        title = fit_text(displayed_title, title_width)
+        self._add(
+            row,
+            4,
+            title,
+            selected_bg if selected else "text",
+        )
+        self._add(
+            row,
+            suffix_x,
+            suffix,
+            selected_dim if selected else "dim",
+        )
+        show_bar = not active_bars or status in ACTIVE_QUEUE_STATUSES
+        if show_bar:
             bar_width = max(12, min(38, width // 2 - 8))
             self._draw_progress(
                 row + 1,
@@ -2106,33 +2407,36 @@ class DlerTUI:
                 selected=selected,
                 queue_mode=queue_mode,
             )
-            if status == "downloading":
-                size = str(task.get("size") or "--")
-                detail = (
-                    f"{task['speed'] or '--'} · ETA {task['eta'] or '--'}"
-                    f" · size {size}"
-                )
-                detail_style = selected_dim if selected else "dim"
-            elif status == "error":
-                detail = summarize_error(
-                    str(task["error"] or "download failed")
-                )
-                detail_style = selected_error if selected else "error"
-            elif status == "completed":
-                detail = f"completed · size {task.get('size') or '--'}"
-                detail_style = selected_dim if selected else "dim"
-            elif status == "paused":
-                detail = "paused"
-                detail_style = selected_dim if selected else "dim"
-            else:
-                detail = "waiting"
-                detail_style = selected_dim if selected else "dim"
-            self._add(
-                row + 1,
-                4 + bar_width + 2,
-                fit_text(detail, max(1, width - bar_width - 8)),
-                detail_style,
+            detail_x = 4 + bar_width + 2
+            detail_width = max(1, width - bar_width - 8)
+        else:
+            detail_x = 4
+            detail_width = max(1, width - 8)
+        size = str(task.get("size") or "")
+        if status == "downloading":
+            detail = (
+                f"{task['speed'] or '--'} · ETA {task['eta'] or '--'}"
+                f" · size {size or '--'}"
             )
+            detail_style = selected_dim if selected else "dim"
+        elif status == "error":
+            detail = summarize_error(str(task["error"] or "download failed"))
+            detail_style = selected_error if selected else "error"
+        elif status == "completed":
+            detail = f"completed · size {size or '--'}"
+            detail_style = selected_dim if selected else "dim"
+        elif status == "paused":
+            detail = f"paused · size {size}" if size else "paused"
+            detail_style = selected_dim if selected else "dim"
+        else:
+            detail = f"waiting · size {size}" if size else "waiting"
+            detail_style = selected_dim if selected else "dim"
+        self._add(
+            row + 1,
+            detail_x,
+            fit_text(detail, detail_width),
+            detail_style,
+        )
 
     def _draw_empty_queue(self, top: int, bottom: int, width: int) -> None:
         self._add(top, 2, "DOWNLOADS", "text", bold=True)
@@ -2163,6 +2467,7 @@ class DlerTUI:
         commands = [
             ("/quality", "set download quality"),
             ("/import FILE", "import multiple URLs"),
+            ("/resume", "pick a past session"),
             ("/output PATH", "change output directory"),
             ("/cookie", "set cookie file path or clear"),
             ("!setup", "configure yt-dlp"),
@@ -2490,7 +2795,12 @@ class DlerTUI:
             cursor_x = min(width - 2, number_width + 1 + cursor_cell)
             self._move_cursor(cursor_y, cursor_x, width)
             return
-        if self.focus == "queue" or self.help_visible or self.log_visible:
+        if (
+            self.focus == "queue"
+            or self.help_visible
+            or self.log_visible
+            or self.sessions_visible
+        ):
             try:
                 curses.curs_set(0)
             except curses.error:
@@ -2562,6 +2872,91 @@ class DlerTUI:
                 fit_text(line, max(1, box_width - 4)),
                 style,
             )
+        self._add(
+            top + box_height - 1,
+            left,
+            "╰" + "─" * (box_width - 2) + "╯",
+            "dim",
+        )
+
+    def _draw_sessions(self, height: int, width: int) -> None:
+        total = len(self.sessions)
+        if total == 0:
+            return
+        visible_cap = max(1, min(12, height - 6))
+        visible = min(visible_cap, total)
+        start = 0
+        if total > visible:
+            start = min(
+                max(0, self.session_index - visible + 1), total - visible
+            )
+        box_width = min(width - 4, 88)
+        box_height = visible + 2
+        left = max(1, (width - box_width) // 2)
+        top = max(1, (height - box_height) // 2)
+        self._add(top, left, "╭" + "─" * (box_width - 2) + "╮", "dim")
+        for row in range(1, box_height - 1):
+            self._fill_row(top + row, width, "background")
+            self._add(top + row, left, "│", "dim")
+            self._add(top + row, left + 1, " " * (box_width - 2), "background")
+            self._add(top + row, left + box_width - 1, "│", "dim")
+        self._add(
+            top,
+            left + 2,
+            " RESUME · Enter open · ↑↓ select · Esc close ",
+            "text",
+            bold=True,
+        )
+        if total > visible:
+            position = f" {start + 1}-{start + visible}/{total} "
+            self._add(
+                top,
+                max(2, left + box_width - display_width(position) - 2),
+                position,
+                "dim",
+            )
+        label_width = max(12, box_width // 2 - 4)
+        for offset in range(visible):
+            index = start + offset
+            session = self.sessions[index]
+            total_tasks, finished = session_task_counts(session)
+            unfinished = total_tasks - finished
+            selected = index == self.session_index
+            row_y = top + 1 + offset
+            self._fill_row(row_y, width, "background")
+            self._add(
+                row_y,
+                left,
+                " " * box_width,
+                "selection" if selected else "background",
+            )
+            self._add(row_y, left, "│", "dim")
+            if selected:
+                self._add(row_y, left, "▌", "selection_accent")
+            self._add(
+                row_y,
+                left + 2,
+                f"{index + 1:>2}.",
+                "selection_dim" if selected else "dim",
+            )
+            self._add(
+                row_y,
+                left + 6,
+                fit_text(session_label(session), label_width),
+                "selection" if selected else "text",
+                bold=True,
+            )
+            stats = f"{total_tasks} item(s) · {unfinished} unfinished"
+            self._add(
+                row_y,
+                left + 8 + label_width,
+                fit_text(
+                    stats,
+                    max(1, box_width - label_width - 11),
+                ),
+                "selection" if selected else "muted",
+            )
+            self._add(row_y, left + box_width - 1, "│", "dim")
         self._add(
             top + box_height - 1,
             left,

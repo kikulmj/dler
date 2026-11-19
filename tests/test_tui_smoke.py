@@ -38,9 +38,11 @@ from dler.tui import (
     QUALITY_ALIASES,
     SLASH_COMMANDS,
     DlerTUI,
+    allocate_sections,
     content_bounds,
     display_width,
     fit_text,
+    main_view_sections,
     palette_window,
     progress_segments,
     queue_row_selected,
@@ -67,6 +69,25 @@ class QueueWindowTests(unittest.TestCase):
         tasks[50]["status"] = "paused"
         start, selected = queue_window(tasks, 99, 5, True)
         self.assertEqual((start, selected), (50, 50))
+
+    def test_main_view_sections_split_by_status(self) -> None:
+        tasks = [
+            {"status": "completed"},
+            {"status": "completed"},
+            {"status": "downloading"},
+            {"status": "queued"},
+            {"status": "error"},
+        ]
+        active, queued, done = main_view_sections(tasks)
+        self.assertEqual(active, [2])
+        self.assertEqual(queued, [3, 4])
+        self.assertEqual(done, [0, 1])
+
+    def test_allocate_sections_keeps_each_section_visible(self) -> None:
+        self.assertEqual(allocate_sections(3, 12, 25, 12), (3, 6, 3))
+        self.assertEqual(allocate_sections(0, 5, 0, 9), (0, 5, 0))
+        self.assertEqual(allocate_sections(3, 0, 37, 14), (3, 0, 11))
+        self.assertEqual(allocate_sections(0, 0, 0, 20), (0, 0, 0))
 
     def test_manual_selection_keeps_visible_window(self) -> None:
         tasks = [{"status": "completed"} for _ in range(100)]
@@ -106,6 +127,109 @@ class QueueWindowTests(unittest.TestCase):
         self.assertEqual(interface.composer, "/quality video-1080")
         self.assertEqual(interface.history_index, 1)
         getmouse.assert_called_once_with()
+
+    def test_mouse_wheel_scrolls_newest_items_only(self) -> None:
+        tasks = [
+            {
+                "id": str(index),
+                "url": "https://example.com/video",
+                "title": "video",
+                "status": status,
+                "progress": 0.0,
+                "speed": None,
+                "eta": None,
+                "size": None,
+                "error": None,
+            }
+            for index, status in enumerate(
+                ["downloading", "pending", "pending", "pending"]
+            )
+        ]
+
+        class Manager:
+            def snapshot(self) -> list[dict]:
+                return tasks
+
+        interface = object.__new__(DlerTUI)
+        interface.manager = Manager()
+        interface.focus = "composer"
+        interface.queue_follow = True
+        interface.selected = 3
+        interface.wheel_section = ""
+        interface._scroll_queue(-1)
+        self.assertEqual(interface.selected, 2)
+        self.assertFalse(interface.queue_follow)
+        interface._scroll_queue(-1)
+        interface._scroll_queue(-1)
+        self.assertEqual(interface.selected, 1)
+
+    def test_mouse_wheel_targets_hovered_section(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.section_bounds = [
+            ("ACTIVE", 2, 4),
+            ("QUEUED", 5, 12),
+            ("DONE", 13, 20),
+        ]
+        interface.wheel_section = ""
+        interface._select_wheel_section(7)
+        self.assertEqual(interface.wheel_section, "QUEUED")
+        interface._select_wheel_section(15)
+        self.assertEqual(interface.wheel_section, "DONE")
+        interface._select_wheel_section(1)
+        self.assertEqual(interface.wheel_section, "DONE")
+
+    def test_done_section_selection_survives_redraw(self) -> None:
+        class Screen:
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 90)
+
+            def addnstr(self, *args, **kwargs) -> None:
+                pass
+
+        tasks = [
+            {
+                "id": str(index),
+                "url": "https://example.com/video",
+                "title": f"item {index}",
+                "status": status,
+                "progress": 100.0 if status == "completed" else 0.0,
+                "speed": "",
+                "eta": "",
+                "size": "10MiB",
+                "error": "",
+            }
+            for index, status in enumerate(
+                ["completed"] * 5 + ["queued"] * 3
+            )
+        ]
+
+        class Manager:
+            def snapshot(self) -> list[dict]:
+                return tasks
+
+        interface = object.__new__(DlerTUI)
+        interface.screen = Screen()
+        interface.colors = {}
+        interface._origin_x = 0
+        interface._content_width = 90
+        interface.manager = Manager()
+        interface.focus = "composer"
+        interface.queue_follow = True
+        interface.selected = 7
+        interface.section_bounds = []
+        interface.wheel_section = ""
+        interface._draw_sections(tasks, 0, 24, 90)
+
+        done_row = next(
+            first
+            for label, first, last in interface.section_bounds
+            if label == "DONE"
+        )
+        interface._select_wheel_section(done_row + 1)
+        interface._scroll_queue(-1)
+        self.assertEqual(interface.selected, 3)
+        interface._draw_sections(tasks, 0, 24, 90)
+        self.assertEqual(interface.selected, 3)
 
     def test_up_and_down_navigate_multiple_slash_commands(self) -> None:
         interface = object.__new__(DlerTUI)
@@ -224,6 +348,7 @@ class DisplayLayoutTests(unittest.TestCase):
                 "/cookie",
                 "/output",
                 "/import",
+                "/resume",
                 "/quality",
                 "/queue",
                 "/clear",
@@ -233,6 +358,41 @@ class DisplayLayoutTests(unittest.TestCase):
                 "/quit",
             ],
         )
+
+    def test_resume_command_opens_session_picker(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.manager = Mock()
+        interface.manager.session_id = "current"
+        interface.sessions_visible = False
+        interface.sessions = []
+        interface.session_index = 4
+        interface._log = lambda *args, **kwargs: None
+        session = {"id": "previous", "created_at": time.time(), "tasks": []}
+        with patch(
+            "dler.tui.list_sessions", return_value=[session]
+        ) as listing:
+            interface._run_slash_command("/resume")
+        listing.assert_called_once_with(exclude_id="current")
+        self.assertTrue(interface.sessions_visible)
+        self.assertEqual(interface.sessions, [session])
+        self.assertEqual(interface.session_index, 0)
+
+    def test_resume_session_restores_selected_session(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.manager = Mock()
+        interface.manager.restore_session.return_value = (2, 1, 0)
+        interface.manager.snapshot.return_value = [{"id": "a"}, {"id": "b"}]
+        interface.sessions_visible = True
+        interface.selected = 0
+        interface.queue_follow = False
+        interface._log = lambda *args, **kwargs: None
+        interface._resume_session(
+            {"id": "previous", "created_at": time.time(), "tasks": []}
+        )
+        self.assertFalse(interface.sessions_visible)
+        interface.manager.restore_session.assert_called_once_with([])
+        self.assertEqual(interface.selected, 1)
+        self.assertTrue(interface.queue_follow)
 
     def test_command_palette_scrolls_to_log(self) -> None:
         interface = object.__new__(DlerTUI)
@@ -595,6 +755,7 @@ exit 0
                     "PYTHONPATH": str(ROOT),
                     "XDG_CONFIG_HOME": str(temp_path / "config"),
                     "XDG_CACHE_HOME": str(temp_path / "cache"),
+                    "XDG_STATE_HOME": str(temp_path / "state"),
                     "DLER_DOWNLOAD_DIR": str(temp_path / "downloads"),
                     "DLER_TEST_DOWNLOAD_LOG": str(temp_path / "download.log"),
                     "PATH": f"{bin_path}:{env.get('PATH', '')}",
@@ -653,7 +814,8 @@ exit 0
                 )
                 self.assertTrue(read_until(b"TUI test video"))
                 self.assertTrue(read_until(b"Completed: TUI test video"))
-                self.assertIn("size 1MiB", rendered())
+                self.assertIn("DONE · 1", rendered())
+                self.assertIn("✓ TUI test video", rendered())
                 download_log = (temp_path / "download.log").read_text(encoding="utf-8")
                 self.assertIn("--extract-audio", download_log)
                 send("/clear\n")

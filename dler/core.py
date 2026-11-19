@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -38,6 +39,7 @@ class MediaInfo:
     thumbnail: str
     extractor: str
     format_count: int
+    size: str = ""
 
     @classmethod
     def from_ytdlp(cls, payload: dict[str, Any]) -> MediaInfo:
@@ -48,6 +50,20 @@ class MediaInfo:
                 duration = format_seconds(seconds)
 
         formats = payload.get("formats")
+        size_bytes = payload.get("filesize") or payload.get("filesize_approx")
+        if not isinstance(size_bytes, (int, float)) and isinstance(formats, list):
+            size_bytes = 0
+            for fmt in formats:
+                if not isinstance(fmt, dict):
+                    continue
+                candidate = fmt.get("filesize") or fmt.get("filesize_approx")
+                if isinstance(candidate, (int, float)):
+                    size_bytes = max(size_bytes, candidate)
+        size = (
+            format_size(size_bytes)
+            if isinstance(size_bytes, (int, float)) and size_bytes > 0
+            else ""
+        )
         return cls(
             id=str(payload.get("id") or ""),
             title=str(payload.get("title") or "Untitled"),
@@ -62,6 +78,7 @@ class MediaInfo:
             thumbnail=str(payload.get("thumbnail") or ""),
             extractor=str(payload.get("extractor_key") or payload.get("extractor") or ""),
             format_count=len(formats) if isinstance(formats, list) else 0,
+            size=size,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -74,6 +91,7 @@ class MediaInfo:
             "thumbnail": self.thumbnail,
             "extractor": self.extractor,
             "format_count": self.format_count,
+            "size": self.size,
         }
 
 
@@ -99,6 +117,7 @@ class DownloadTask:
     pause_requested: bool = field(default=False, repr=False)
     resume_status: str = field(default="", repr=False)
     remove_requested: bool = field(default=False, repr=False)
+    interrupted: bool = field(default=False, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -125,6 +144,11 @@ _SIZE_RE = re.compile(
     r"\bof\s+(?:~\s*)?(?P<size>\d+(?:\.\d+)?\s*[KMGTPE]?i?B)\b",
     re.IGNORECASE,
 )
+_DESTINATION_RE = re.compile(r"^\[download\] Destination:\s+(?P<path>.+)$")
+_MERGE_RE = re.compile(r'^\[Merger\] Merging formats into "(?P<path>.+)"$')
+_ALREADY_DOWNLOADED_RE = re.compile(
+    r"^\[download\] (?P<path>.+?) has already been downloaded"
+)
 _AUDIO_EXTENSIONS = {
     ".aac",
     ".flac",
@@ -149,6 +173,27 @@ def format_seconds(value: float) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{seconds:02d}"
     return f"{minutes}:{seconds:02d}"
+
+
+def format_size(size_bytes: int | float) -> str:
+    value = float(size_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            if unit == "B":
+                return f"{int(value)}B"
+            return f"{value:.2f}{unit}"
+        value /= 1024
+    return f"{value:.2f}TiB"
+
+
+def _path_size(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return ""
+    return format_size(size) if size > 0 else ""
 
 
 _BLOCK_PARTIALS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
@@ -436,6 +481,91 @@ def atomic_write_text(path: Path, content: str, *, private: bool = False) -> Non
 
 def _looks_like_json_cookie(content: str) -> bool:
     return content.lstrip().startswith(("{", "["))
+
+
+SESSION_SCHEMA_VERSION = 1
+SESSION_KEEP = 20
+SESSION_FINISHED_STATUSES = {"completed", "cancelled"}
+
+
+def state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME")
+    root = Path(base).expanduser() if base else Path.home() / ".local" / "state"
+    return root / "dler"
+
+
+def sessions_dir() -> Path:
+    return state_dir() / "sessions"
+
+
+def _new_session_id() -> str:
+    return f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+
+
+def _read_session_file(path: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
+        return None
+    return payload
+
+
+def list_sessions(
+    directory: Path | None = None,
+    *,
+    exclude_id: str | None = None,
+) -> list[dict[str, Any]]:
+    folder = Path(directory).expanduser() if directory is not None else sessions_dir()
+    try:
+        paths = list(folder.glob("*.json"))
+    except OSError:
+        return []
+    sessions: list[dict[str, Any]] = []
+    for path in paths:
+        payload = _read_session_file(path)
+        if payload is None:
+            continue
+        if exclude_id is not None and str(payload.get("id") or "") == exclude_id:
+            continue
+        payload["path"] = str(path)
+        sessions.append(payload)
+    sessions.sort(
+        key=lambda item: float(
+            item.get("updated_at") or item.get("created_at") or 0
+        ),
+        reverse=True,
+    )
+    return sessions
+
+
+def prune_sessions(directory: Path, keep: int = SESSION_KEEP) -> None:
+    try:
+        paths = sorted(
+            directory.glob("*.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    for path in paths[keep:]:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def session_task_counts(payload: dict[str, Any]) -> tuple[int, int]:
+    tasks = payload.get("tasks")
+    values = tasks if isinstance(tasks, list) else []
+    finished = sum(
+        1
+        for task in values
+        if isinstance(task, dict)
+        and task.get("status") in SESSION_FINISHED_STATUSES
+    )
+    return len(values), finished
 
 
 def _json_cookie_items(payload: Any) -> list[dict[str, Any]]:
@@ -842,6 +972,7 @@ def fetch_info(
     timeout: float = 120,
     ytdlp: str | None = None,
     browser: str | None = None,
+    on_start: Callable[[subprocess.Popen[str]], None] | None = None,
 ) -> MediaInfo:
     normalized_url = normalize_url(url)
     executable = ytdlp or require_binary("yt-dlp")
@@ -856,24 +987,33 @@ def fetch_info(
         normalized_url,
     ]
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             command,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            check=False,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as error:
-        raise DlerError("Timed out while reading video information", "timeout") from error
     except OSError as error:
         raise DlerError(f"Could not start yt-dlp: {error}", "process_error") from error
 
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or "Could not read video information"
+    if on_start is not None:
+        on_start(process)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        process.kill()
+        process.communicate()
+        raise DlerError(
+            "Timed out while reading video information", "timeout"
+        ) from error
+
+    if process.returncode != 0:
+        detail = (stderr or "").strip() or "Could not read video information"
         raise DlerError(detail[-4000:], "ytdlp_error")
 
     try:
-        payload = json.loads(completed.stdout)
+        payload = json.loads(stdout)
     except json.JSONDecodeError as error:
         raise DlerError("yt-dlp returned invalid JSON", "invalid_response") from error
     if not isinstance(payload, dict):
@@ -940,6 +1080,8 @@ class DownloadManager:
         on_change: Callable[[], None] | None = None,
         extra_ytdlp_args: Sequence[str] | None = None,
         ytdlp: str | None = None,
+        session_dir: Path | None = None,
+        resolve_titles: bool = False,
     ) -> None:
         self.output_dir = output_dir
         self.cookie_path = cookie_path
@@ -952,6 +1094,26 @@ class DownloadManager:
         self._lock = threading.RLock()
         self._active = 0
         self._closed = False
+        self._title_queue: queue.Queue[str | None] | None = None
+        self._title_seen: set[str] = set()
+        self._title_stop = threading.Event()
+        self._meta_processes: set[subprocess.Popen[str]] = set()
+        if resolve_titles:
+            self._title_queue = queue.Queue()
+            for _ in range(2):
+                threading.Thread(
+                    target=self._title_worker, daemon=True
+                ).start()
+        self.session_id = _new_session_id()
+        self.session_started_at = time.time()
+        self.session_dir = (
+            Path(session_dir).expanduser() if session_dir is not None else None
+        )
+        self.session_path = (
+            self.session_dir / f"{self.session_id}.json"
+            if self.session_dir is not None
+            else None
+        )
 
     def bind_output(self, output_dir: Path) -> None:
         with self._lock:
@@ -980,16 +1142,17 @@ class DownloadManager:
         normalized_url = normalize_url(url)
         task_id = uuid.uuid4().hex[:8]
         with self._lock:
-            self._tasks.append(
-                DownloadTask(
-                    id=task_id,
-                    url=normalized_url,
-                    title=title.strip() or normalized_url,
-                    kind=kind,
-                    format_selector=format_selector,
-                    audio_quality=audio_quality,
-                )
+            task = DownloadTask(
+                id=task_id,
+                url=normalized_url,
+                title=title.strip() or normalized_url,
+                kind=kind,
+                format_selector=format_selector,
+                audio_quality=audio_quality,
             )
+            self._tasks.append(task)
+            self._enqueue_metadata_locked(task)
+            self._persist_locked()
         self._notify()
         return task_id
 
@@ -1005,15 +1168,91 @@ class DownloadManager:
         self.start(task_id)
         return task_id
 
-    def update_title(self, url: str, title: str) -> None:
+    def update_title(self, url: str, title: str, size: str = "") -> None:
         with self._lock:
             changed = False
+            estimate = f"~{size}" if size else ""
             for task in self._tasks:
-                if task.url == url and task.title != title:
+                if task.url != url:
+                    continue
+                if title and task.title != title:
                     task.title = title
                     changed = True
+                if estimate and (not task.size or task.size.startswith("~")):
+                    if task.size != estimate:
+                        task.size = estimate
+                        changed = True
+            if changed:
+                self._persist_locked()
         if changed:
             self._notify()
+
+    @staticmethod
+    def _title_is_url(title: str) -> bool:
+        return title.startswith(("http://", "https://"))
+
+    def _metadata_needed(self, task: DownloadTask) -> bool:
+        return self._title_is_url(task.title) or not task.size
+
+    def _enqueue_metadata_locked(self, task: DownloadTask) -> None:
+        if self._title_queue is None or self._title_stop.is_set():
+            return
+        if not self._metadata_needed(task) or task.url in self._title_seen:
+            return
+        self._title_seen.add(task.url)
+        self._title_queue.put(task.id)
+
+    def _title_worker(self) -> None:
+        pending = self._title_queue
+        if pending is None:
+            return
+        while not self._title_stop.is_set():
+            try:
+                task_id = pending.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if task_id is None:
+                return
+            if self._title_stop.is_set():
+                return
+            with self._lock:
+                task = self._find_locked(task_id)
+                if task is None or not self._metadata_needed(task):
+                    continue
+                url = task.url
+                cookie_path = self.cookie_path
+                browser = self.browser_cookie
+                extra_args = tuple(self.extra_ytdlp_args)
+                executable = self.ytdlp
+            started: list[subprocess.Popen[str]] = []
+
+            def track(process: subprocess.Popen[str]) -> None:
+                with self._lock:
+                    if self._closed:
+                        self._signal_process(process, signal.SIGTERM)
+                    else:
+                        self._meta_processes.add(process)
+                        started.append(process)
+
+            try:
+                info = fetch_info(
+                    url,
+                    cookie_path=cookie_path,
+                    extra_ytdlp_args=extra_args,
+                    timeout=45,
+                    ytdlp=executable,
+                    browser=browser,
+                    on_start=track,
+                )
+            except (DlerError, OSError):
+                continue
+            finally:
+                with self._lock:
+                    for process in started:
+                        self._meta_processes.discard(process)
+            title = info.title.strip()
+            if title and not self._title_is_url(title):
+                self.update_title(url, title, info.size)
 
     def start(self, task_id: str) -> bool:
         with self._lock:
@@ -1022,6 +1261,7 @@ class DownloadManager:
                 return False
             task.status = "queued"
             self._fill_slots_locked()
+            self._persist_locked()
         self._notify()
         return True
 
@@ -1036,6 +1276,8 @@ class DownloadManager:
                 task.status = "queued"
                 count += 1
             self._fill_slots_locked()
+            if count:
+                self._persist_locked()
         if count:
             self._notify()
         return count
@@ -1058,6 +1300,7 @@ class DownloadManager:
                 process = task.process
                 task.status = "cancelling"
                 was_paused = task.pause_requested
+            self._persist_locked()
         if process is not None and process.poll() is None:
             if was_paused:
                 self._signal_process(process, signal.SIGCONT)
@@ -1083,6 +1326,7 @@ class DownloadManager:
             task.pause_requested = True
             task.status = "paused"
             process = task.process
+            self._persist_locked()
         if process is not None and process.poll() is None:
             self._signal_process(process, signal.SIGSTOP)
         self._notify()
@@ -1106,6 +1350,7 @@ class DownloadManager:
             process = task.process
             if target == "queued":
                 self._fill_slots_locked()
+            self._persist_locked()
         if process is not None and process.poll() is None:
             self._signal_process(process, signal.SIGCONT)
         self._notify()
@@ -1129,6 +1374,8 @@ class DownloadManager:
                 count += 1
                 if task.process is not None:
                     processes.append(task.process)
+            if count:
+                self._persist_locked()
         for process in processes:
             if process.poll() is None:
                 self._signal_process(process, signal.SIGSTOP)
@@ -1157,6 +1404,7 @@ class DownloadManager:
                     processes.append(task.process)
             if count:
                 self._fill_slots_locked()
+                self._persist_locked()
         for process in processes:
             if process.poll() is None:
                 self._signal_process(process, signal.SIGCONT)
@@ -1186,7 +1434,9 @@ class DownloadManager:
             task.remove_requested = False
             task.started_at = None
             task.finished_at = None
+            self._enqueue_metadata_locked(task)
             self._fill_slots_locked()
+            self._persist_locked()
         self._notify()
         return True
 
@@ -1199,6 +1449,8 @@ class DownloadManager:
                 if task.status not in {"completed", "error", "cancelled"}
             ]
             removed = previous - len(self._tasks)
+            if removed:
+                self._persist_locked()
         if removed:
             self._notify()
         return removed
@@ -1221,6 +1473,7 @@ class DownloadManager:
                 process = None
                 was_paused = False
                 self._tasks.remove(task)
+            self._persist_locked()
         if process is not None and process.poll() is None:
             if was_paused:
                 self._signal_process(process, signal.SIGCONT)
@@ -1235,6 +1488,73 @@ class DownloadManager:
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
             return [task.snapshot() for task in self._tasks]
+
+    def restore_session(
+        self,
+        records: Sequence[Any],
+        *,
+        auto_start: bool = True,
+    ) -> tuple[int, int, int]:
+        """Restore a saved session into the queue.
+
+        Finished entries are restored as completed/cancelled rows so the
+        session is visible; only unfinished entries are started. Returns
+        ``(restored, restored_finished, duplicates)``.
+        """
+        restored = finished = duplicates = 0
+        restored_tasks: list[DownloadTask] = []
+        with self._lock:
+            known = {task.url for task in self._tasks}
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                url = str(record.get("url") or "").strip()
+                if not url:
+                    continue
+                status = str(record.get("status") or "pending")
+                if url in known:
+                    duplicates += 1
+                    continue
+                if status in SESSION_FINISHED_STATUSES:
+                    restored_status = status
+                    progress = 100.0 if status == "completed" else 0.0
+                    finished += 1
+                elif status == "error":
+                    restored_status = "error"
+                    progress = 0.0
+                else:
+                    restored_status = "pending"
+                    progress = 0.0
+                task = DownloadTask(
+                    id=uuid.uuid4().hex[:8],
+                    url=url,
+                    title=str(record.get("title") or url),
+                    kind=str(record.get("kind") or "video"),
+                    status=restored_status,
+                    progress=progress,
+                    size=str(record.get("size") or ""),
+                    error=str(record.get("error") or "")
+                    if status == "error"
+                    else "",
+                    format_selector=str(record.get("format_selector") or ""),
+                    audio_quality=str(record.get("audio_quality") or "0"),
+                )
+                known.add(url)
+                self._tasks.append(task)
+                restored_tasks.append(task)
+                restored += 1
+            if auto_start:
+                for task in restored_tasks:
+                    if task.status == "pending":
+                        task.status = "queued"
+                if restored_tasks:
+                    self._fill_slots_locked()
+            for task in restored_tasks:
+                self._enqueue_metadata_locked(task)
+            self._persist_locked()
+        if restored:
+            self._notify()
+        return restored, finished, duplicates
 
     def active_count(self) -> int:
         with self._lock:
@@ -1255,14 +1575,24 @@ class DownloadManager:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._title_stop.set()
+            if self._title_queue is not None:
+                for _ in range(2):
+                    self._title_queue.put(None)
             processes = [
                 task.process
                 for task in self._tasks
                 if task.process is not None and task.process.poll() is None
             ]
+            processes.extend(self._meta_processes)
+            self._meta_processes.clear()
             for task in self._tasks:
                 if task.status in {"starting", "downloading", "paused", "cancelling"}:
                     task.cancel_requested = True
+                    task.interrupted = True
+                    task.status = "paused"
+                    task.finished_at = None
+            self._persist_locked()
         for process in processes:
             self._signal_process(process, signal.SIGCONT)
             self._signal_process(process, signal.SIGTERM)
@@ -1336,6 +1666,7 @@ class DownloadManager:
                 task.status = "paused"
             else:
                 task.status = "downloading"
+            self._persist_locked()
         if cancel_now:
             self._signal_process(process, signal.SIGTERM)
         elif pause_now:
@@ -1343,16 +1674,27 @@ class DownloadManager:
         self._notify()
 
         assert process.stdout is not None
+        output_path = ""
         try:
             for raw_line in process.stdout:
                 line = _ANSI_RE.sub("", raw_line).strip()
                 if not line:
                     continue
+                for pattern in (_MERGE_RE, _DESTINATION_RE, _ALREADY_DOWNLOADED_RE):
+                    path_match = pattern.match(line)
+                    if path_match:
+                        output_path = path_match.group("path").strip().strip('"')
+                        break
                 with self._lock:
                     task.output_tail.append(line)
                     parsed = parse_progress_details(line)
                     if parsed:
-                        task.progress, task.speed, task.eta, task.size = parsed
+                        progress, speed, eta, size = parsed
+                        task.progress = progress
+                        task.speed = speed
+                        task.eta = eta
+                        if size:
+                            task.size = size
                 self._notify()
         finally:
             process.stdout.close()
@@ -1361,13 +1703,19 @@ class DownloadManager:
         with self._lock:
             task.process = None
             task.finished_at = now()
-            if task.cancel_requested:
+            if task.cancel_requested and task.interrupted:
+                task.status = "paused"
+                task.finished_at = None
+            elif task.cancel_requested:
                 task.status = "cancelled"
             elif return_code == 0:
                 task.status = "completed"
                 task.progress = 100.0
                 task.speed = ""
                 task.eta = ""
+                final_size = _path_size(output_path)
+                if final_size:
+                    task.size = final_size
             else:
                 task.status = "error"
                 detail = "\n".join(task.output_tail).strip()
@@ -1376,6 +1724,7 @@ class DownloadManager:
                 self._tasks.remove(task)
             self._active = max(0, self._active - 1)
             self._fill_slots_locked()
+            self._persist_locked()
         self._notify()
 
     def _finish_error(self, task_id: str, message: str) -> None:
@@ -1390,6 +1739,7 @@ class DownloadManager:
                     self._tasks.remove(task)
             self._active = max(0, self._active - 1)
             self._fill_slots_locked()
+            self._persist_locked()
         self._notify()
 
     def _signal_process(self, process: subprocess.Popen[str], sig: int) -> None:
@@ -1408,6 +1758,44 @@ class DownloadManager:
 
     def _find_locked(self, task_id: str) -> DownloadTask | None:
         return next((task for task in self._tasks if task.id == task_id), None)
+
+    def _persist_locked(self) -> None:
+        if self.session_path is None or self.session_dir is None:
+            return
+        if not self._tasks:
+            try:
+                self.session_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        payload = {
+            "schema": SESSION_SCHEMA_VERSION,
+            "id": self.session_id,
+            "created_at": self.session_started_at,
+            "updated_at": time.time(),
+            "tasks": [
+                {
+                    "url": task.url,
+                    "title": task.title,
+                    "kind": task.kind,
+                    "status": task.status,
+                    "progress": task.progress,
+                    "size": task.size,
+                    "error": task.error,
+                    "format_selector": task.format_selector,
+                    "audio_quality": task.audio_quality,
+                }
+                for task in self._tasks
+            ],
+        }
+        try:
+            atomic_write_text(
+                self.session_path,
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            )
+            prune_sessions(self.session_dir)
+        except OSError:
+            pass
 
     def _notify(self) -> None:
         if self.on_change is None:
