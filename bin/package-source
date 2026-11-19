@@ -25,9 +25,7 @@ cp "$PROJECT_DIR"/bin/build "$PROJECT_DIR"/bin/dler \
 cp "$PROJECT_DIR"/examples/* "$TEMP_DIR/$SOURCE_NAME/examples/"
 cp "$PROJECT_DIR"/pkgbuild/PKGBUILD "$PROJECT_DIR"/pkgbuild/dler.desktop \
     "$PROJECT_DIR"/pkgbuild/dler.svg "$TEMP_DIR/$SOURCE_NAME/pkgbuild/"
-cp "$PROJECT_DIR"/tests/test_*.py "$PROJECT_DIR"/tests/web_interaction.cjs \
-    "$TEMP_DIR/$SOURCE_NAME/tests/"
-cp -a "$PROJECT_DIR/web" "$TEMP_DIR/$SOURCE_NAME/"
+cp "$PROJECT_DIR"/tests/test_*.py "$TEMP_DIR/$SOURCE_NAME/tests/"
 
 chmod 755 "$TEMP_DIR/$SOURCE_NAME/install.sh" \
     "$TEMP_DIR/$SOURCE_NAME"/bin/* \
