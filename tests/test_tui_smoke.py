@@ -80,8 +80,8 @@ class QueueWindowTests(unittest.TestCase):
         ]
         active, queued, done = main_view_sections(tasks)
         self.assertEqual(active, [2])
-        self.assertEqual(queued, [3, 4])
-        self.assertEqual(done, [0, 1])
+        self.assertEqual(queued, [3])
+        self.assertEqual(done, [0, 1, 4])
 
     def test_allocate_sections_keeps_each_section_visible(self) -> None:
         self.assertEqual(allocate_sections(3, 12, 25, 12), (3, 6, 3))
@@ -442,9 +442,9 @@ class DisplayLayoutTests(unittest.TestCase):
         )
         self.assertEqual(
             synced,
+            "# old template comment\n"
             "--limit-rate 5M\n--proxy http://127.0.0.1:7890\n",
         )
-        self.assertNotIn("old template comment", synced)
         self.assertEqual(interface._sync_setup_editor_content(synced), synced)
 
     def test_setup_raw_editor_updates_next_download_args(self) -> None:
@@ -480,8 +480,53 @@ class DisplayLayoutTests(unittest.TestCase):
         )
         write.assert_called_once_with(
             Path("/tmp/yt-dlp.args"),
-            "--limit-rate 5M\n--proxy http://127.0.0.1:7890\n",
+            "# comment\n--limit-rate 5M\n--proxy http://127.0.0.1:7890\n",
+            private=True,
         )
+
+    def test_editor_single_line_paste_does_not_duplicate(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.editor_lines = ["# Netscape HTTP Cookie File"]
+        interface.editor_row = 0
+        interface.editor_col = 0
+        interface.editor_dirty = False
+        interface.editor_exit_armed = True
+        interface._editor_paste(".example.com\tTRUE\t/\tsession\tabc")
+        self.assertEqual(
+            interface.editor_lines,
+            [".example.com\tTRUE\t/\tsession\tabc# Netscape HTTP Cookie File"],
+        )
+        self.assertEqual(interface.editor_row, 0)
+
+    def test_editor_multi_line_paste(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.editor_lines = ["ab"]
+        interface.editor_row = 0
+        interface.editor_col = 1
+        interface.editor_dirty = False
+        interface.editor_exit_armed = False
+        interface._editor_paste("x\ny")
+        self.assertEqual(interface.editor_lines, ["ax", "yb"])
+        self.assertEqual((interface.editor_row, interface.editor_col), (1, 1))
+
+    def test_setup_save_clamps_cursor_when_content_shrinks(self) -> None:
+        interface = object.__new__(DlerTUI)
+        interface.editor_kind = "setup"
+        interface.editor_path = Path("/tmp/yt-dlp.args")
+        interface.editor_lines = ["--limit-rate 5M", "", ""]
+        interface.editor_row = 2
+        interface.editor_col = 0
+        interface.editor_dirty = True
+        interface.editor_exit_armed = False
+        interface.editor_status = ""
+        interface.extra_ytdlp_args = []
+        interface.manager = Mock()
+        interface._ui_dirty = False
+        interface._log = lambda text, style="info": None
+        with patch("dler.tui.atomic_write_text"):
+            interface._save_editor()
+        self.assertEqual(interface.editor_lines, ["--limit-rate 5M"])
+        self.assertEqual(interface.editor_row, 0)
 
     def test_palette_falls_back_to_nearest_xterm_256_color(self) -> None:
         self.assertEqual(nearest_xterm_color(TEXT), 255)

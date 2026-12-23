@@ -149,6 +149,27 @@ _MERGE_RE = re.compile(r'^\[Merger\] Merging formats into "(?P<path>.+)"$')
 _ALREADY_DOWNLOADED_RE = re.compile(
     r"^\[download\] (?P<path>.+?) has already been downloaded"
 )
+_EXTRACT_AUDIO_RE = re.compile(r"^\[ExtractAudio\] Destination:\s+(?P<path>.+)$")
+_DESTINATION_PATTERNS = (
+    _EXTRACT_AUDIO_RE,
+    _MERGE_RE,
+    _DESTINATION_RE,
+    _ALREADY_DOWNLOADED_RE,
+)
+
+
+def parse_destination_line(line: str) -> str:
+    """Return the output path a yt-dlp log line points at, or "".
+
+    Later lines win for callers that keep the last non-empty result, so an
+    [ExtractAudio] destination replaces the intermediate download path.
+    """
+    clean_line = _ANSI_RE.sub("", line).strip()
+    for pattern in _DESTINATION_PATTERNS:
+        match = pattern.match(clean_line)
+        if match:
+            return match.group("path").strip().strip('"')
+    return ""
 _AUDIO_EXTENSIONS = {
     ".aac",
     ".flac",
@@ -463,6 +484,7 @@ def save_config(values: dict[str, Any]) -> None:
     atomic_write_text(
         path,
         json.dumps(current, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        private=True,
     )
 
 
@@ -870,7 +892,7 @@ def ytdlp_config_path() -> Path:
 def ensure_ytdlp_config() -> Path:
     path = ytdlp_config_path()
     if not path.exists():
-        atomic_write_text(path, "")
+        atomic_write_text(path, "", private=True)
     return path
 
 
@@ -950,13 +972,13 @@ def read_ytdlp_args(path: str | Path | None = None) -> list[str]:
         ):
             args = list(configured_list)
             if args:
-                atomic_write_text(source, format_ytdlp_args(args))
+                atomic_write_text(source, format_ytdlp_args(args), private=True)
             return args
         configured_text = config.get("ytdlp_args_text")
         if isinstance(configured_text, str):
             cleaned = _clean_ytdlp_args_text(configured_text)
             if cleaned:
-                atomic_write_text(source, cleaned + "\n")
+                atomic_write_text(source, cleaned + "\n", private=True)
             return parse_ytdlp_args_text(cleaned)
         return []
     except OSError as error:
@@ -1630,25 +1652,30 @@ class DownloadManager:
             if not task:
                 self._active = max(0, self._active - 1)
                 return
+            url = task.url
+            audio = task.kind == "audio"
+            format_selector = task.format_selector
+            audio_quality = task.audio_quality
+            task.started_at = now()
+
+        try:
             command = build_download_command(
-                task.url,
-                audio=task.kind == "audio",
+                url,
+                audio=audio,
                 output_dir=self.output_dir,
-                format_selector=task.format_selector,
-                audio_quality=task.audio_quality,
+                format_selector=format_selector,
+                audio_quality=audio_quality,
                 cookie_path=self.cookie_path,
                 browser=self.browser_cookie,
                 extra_ytdlp_args=self.extra_ytdlp_args,
                 ytdlp=self.ytdlp,
             )
-            task.started_at = now()
-
-        try:
             process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",
                 bufsize=1,
                 start_new_session=True,
             )
@@ -1680,11 +1707,9 @@ class DownloadManager:
                 line = _ANSI_RE.sub("", raw_line).strip()
                 if not line:
                     continue
-                for pattern in (_MERGE_RE, _DESTINATION_RE, _ALREADY_DOWNLOADED_RE):
-                    path_match = pattern.match(line)
-                    if path_match:
-                        output_path = path_match.group("path").strip().strip('"')
-                        break
+                destination = parse_destination_line(line)
+                if destination:
+                    output_path = destination
                 with self._lock:
                     task.output_tail.append(line)
                     parsed = parse_progress_details(line)
@@ -1731,8 +1756,8 @@ class DownloadManager:
         with self._lock:
             task = self._find_locked(task_id)
             if task:
-                task.status = "error"
-                task.error = message
+                task.status = "cancelled" if task.cancel_requested else "error"
+                task.error = "" if task.cancel_requested else message
                 task.process = None
                 task.finished_at = now()
                 if task.remove_requested:
@@ -1792,6 +1817,7 @@ class DownloadManager:
             atomic_write_text(
                 self.session_path,
                 json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                private=True,
             )
             prune_sessions(self.session_dir)
         except OSError:

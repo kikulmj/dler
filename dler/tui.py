@@ -242,7 +242,7 @@ def progress_segments(progress: float, width: int) -> tuple[str, str]:
 ACTIVE_QUEUE_STATUSES = frozenset(
     {"starting", "downloading", "paused", "cancelling"}
 )
-FINISHED_QUEUE_STATUSES = frozenset({"completed", "cancelled"})
+FINISHED_QUEUE_STATUSES = frozenset({"completed", "cancelled", "error"})
 
 
 def main_view_sections(
@@ -1675,13 +1675,14 @@ class DlerTUI:
             atomic_write_text(
                 ensure_ytdlp_config(),
                 format_ytdlp_args(self.extra_ytdlp_args),
+                private=True,
             )
             return
         args = self._default_ytdlp_args()
         if not args:
             return
         path = ensure_ytdlp_config()
-        atomic_write_text(path, format_ytdlp_args(args))
+        atomic_write_text(path, format_ytdlp_args(args), private=True)
         self.extra_ytdlp_args = args
         self.manager.set_extra_ytdlp_args(args)
 
@@ -1720,17 +1721,18 @@ class DlerTUI:
         atomic_write_text(
             ensure_ytdlp_config(),
             format_ytdlp_args(args),
+            private=True,
         )
         self.extra_ytdlp_args = args
         self.manager.set_extra_ytdlp_args(args)
         self._ui_dirty = True
 
     def _sync_setup_editor_content(self, content: str) -> str:
-        lines = [
-            line.strip()
-            for line in content.splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
+        # Preserve the user's comments and blank lines; only trailing
+        # whitespace is normalized. parse_ytdlp_args_text ignores them.
+        lines = [line.rstrip() for line in content.splitlines()]
+        while lines and not lines[-1].strip():
+            lines.pop()
         return "\n".join(lines) + ("\n" if lines else "")
 
     def _open_editor(
@@ -1887,10 +1889,15 @@ class DlerTUI:
         line = self.editor_lines[self.editor_row]
         before = line[: self.editor_col]
         after = line[self.editor_col :]
-        replacement = [before + parts[0], *parts[1:-1], parts[-1] + after]
-        self.editor_lines[self.editor_row : self.editor_row + 1] = replacement
-        self.editor_row += len(replacement) - 1
-        self.editor_col = len(parts[-1])
+        row = self.editor_row
+        if len(parts) == 1:
+            replacement = [before + parts[0] + after]
+            self.editor_col += len(parts[0])
+        else:
+            replacement = [before + parts[0], *parts[1:-1], parts[-1] + after]
+            self.editor_row += len(replacement) - 1
+            self.editor_col = len(parts[-1])
+        self.editor_lines[row : row + 1] = replacement
         self.editor_dirty = True
         self.editor_exit_armed = False
 
@@ -1918,7 +1925,8 @@ class DlerTUI:
                         ensure_ascii=False,
                         indent=2,
                     ) + "\n"
-                    self.editor_lines = content.splitlines()
+                    self.editor_lines = content.splitlines() or [""]
+                    self._clamp_editor_cursor()
                 atomic_write_text(self.editor_path, content, private=True)
                 self.cookie_path = str(self.editor_path.resolve())
                 self.manager.set_cookie(self.cookie_path)
@@ -1932,10 +1940,11 @@ class DlerTUI:
             else:
                 cleaned = self._sync_setup_editor_content(content)
                 args = parse_ytdlp_args_text(cleaned)
-                atomic_write_text(self.editor_path, cleaned)
+                atomic_write_text(self.editor_path, cleaned, private=True)
                 self.extra_ytdlp_args = args
                 self.manager.set_extra_ytdlp_args(args)
-                self.editor_lines = cleaned.splitlines()
+                self.editor_lines = cleaned.splitlines() or [""]
+                self._clamp_editor_cursor()
                 self._ui_dirty = True
                 count = len(args)
                 self.editor_status = f"Saved yt-dlp setup · {count} arguments"
@@ -1950,6 +1959,16 @@ class DlerTUI:
             return
         self.editor_dirty = False
         self.editor_exit_armed = False
+
+    def _clamp_editor_cursor(self) -> None:
+        if not getattr(self, "editor_lines", None):
+            self.editor_lines = [""]
+        row = getattr(self, "editor_row", 0)
+        col = getattr(self, "editor_col", 0)
+        self.editor_row = max(0, min(row, len(self.editor_lines) - 1))
+        self.editor_col = max(
+            0, min(col, len(self.editor_lines[self.editor_row]))
+        )
 
     def _paste_clipboard(self) -> str:
         for command in (
@@ -2351,6 +2370,8 @@ class DlerTUI:
             marker, marker_style = "✓", "success"
         elif status == "error":
             marker, marker_style = "✕", "error"
+        elif status == "cancelled":
+            marker, marker_style = "⊘", "dim"
         elif status == "paused":
             marker, marker_style = "Ⅱ", "dim"
         elif status in {"starting", "downloading"}:
@@ -2371,6 +2392,8 @@ class DlerTUI:
             suffix = "done"
         elif status == "error":
             suffix = "failed"
+        elif status == "cancelled":
+            suffix = "cancelled"
         elif status == "paused":
             suffix = "paused"
         else:
@@ -2424,6 +2447,9 @@ class DlerTUI:
             detail_style = selected_error if selected else "error"
         elif status == "completed":
             detail = f"completed · size {size or '--'}"
+            detail_style = selected_dim if selected else "dim"
+        elif status == "cancelled":
+            detail = f"cancelled · size {size}" if size else "cancelled"
             detail_style = selected_dim if selected else "dim"
         elif status == "paused":
             detail = f"paused · size {size}" if size else "paused"
@@ -2778,6 +2804,7 @@ class DlerTUI:
 
     def _position_cursor(self, height: int, width: int) -> None:
         if self.mode == "editor":
+            self._clamp_editor_cursor()
             body_top = 5
             body_bottom = height - 3
             body_height = max(1, body_bottom - body_top)

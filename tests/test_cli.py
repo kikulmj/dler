@@ -36,6 +36,10 @@ class CliTests(unittest.TestCase):
         ytdlp = self.bin_dir / "yt-dlp"
         ytdlp.write_text(FAKE_YTDLP, encoding="utf-8")
         ytdlp.chmod(0o755)
+        for name in ("mpv", "ffmpeg"):
+            stub = self.bin_dir / name
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
         self.env = os.environ.copy()
         self.env["PYTHONPATH"] = str(ROOT)
         self.env["PATH"] = f"{self.bin_dir}:{self.env.get('PATH', '')}"

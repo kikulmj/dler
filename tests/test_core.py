@@ -28,6 +28,7 @@ from dler.core import (
     guess_download_kind,
     list_sessions,
     load_config,
+    parse_destination_line,
     parse_ytdlp_args_text,
     parse_progress,
     parse_progress_details,
@@ -759,6 +760,55 @@ class CoreTests(unittest.TestCase):
             3,
         )
         manager.close()
+
+    def test_failed_command_construction_releases_queue_slot(self) -> None:
+        manager = DownloadManager(
+            output_dir=self.root,
+            ytdlp=str(self.fake_ytdlp),
+            cookie_path=str(self.root / "missing-cookies.txt"),
+            max_concurrent=1,
+        )
+        manager.download("https://example.com/one", "One")
+        self.assertTrue(manager.wait_for_idle(3))
+        task = manager.snapshot()[0]
+        self.assertEqual(task["status"], "error")
+        self.assertIn("Could not start yt-dlp", task["error"])
+        # The slot must be free again for the next task.
+        manager.cookie_path = None
+        manager.download("https://example.com/two", "Two")
+        self.assertTrue(manager.wait_for_idle(3))
+        statuses = [item["status"] for item in manager.snapshot()]
+        self.assertEqual(statuses, ["error", "completed"])
+        manager.close()
+
+    def test_parse_destination_line(self) -> None:
+        self.assertEqual(
+            parse_destination_line("[download] Destination: /tmp/a b.mp4"),
+            "/tmp/a b.mp4",
+        )
+        self.assertEqual(
+            parse_destination_line("[ExtractAudio] Destination: /tmp/a.mp3"),
+            "/tmp/a.mp3",
+        )
+        self.assertEqual(
+            parse_destination_line('[Merger] Merging formats into "/tmp/a.mkv"'),
+            "/tmp/a.mkv",
+        )
+        self.assertEqual(
+            parse_destination_line(
+                "[download] /tmp/a.mp4 has already been downloaded"
+            ),
+            "/tmp/a.mp4",
+        )
+        self.assertEqual(parse_destination_line("[download]  50% of 1MiB"), "")
+
+    def test_save_config_writes_private_file(self) -> None:
+        with patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": str(self.root / "config")}
+        ):
+            save_config({"mode": "video-best"})
+            mode = config_path().stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
 
     def test_clear_finished(self) -> None:
         manager = DownloadManager(output_dir=self.root, ytdlp=str(self.fake_ytdlp))

@@ -4,7 +4,6 @@ import argparse
 import json
 import subprocess
 import sys
-from collections import deque
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -17,6 +16,8 @@ from .core import (
     doctor_checks,
     fetch_info,
     load_config,
+    parse_destination_line,
+    prepare_cookie_file,
     read_url_file,
     read_ytdlp_args,
     require_binary,
@@ -282,19 +283,16 @@ def command_download(args: argparse.Namespace) -> int:
             browser=browser,
             extra_ytdlp_args=extra_args,
         )
-        tail: deque[str] = deque(maxlen=30)
+        destination = ""
 
         def show_line(line: str) -> None:
-            tail.append(line)
+            nonlocal destination
+            found = parse_destination_line(line)
+            if found:
+                destination = found
             print(line, file=sys.stderr, flush=True)
 
         return_code = run_streaming(command, on_line=show_line)
-        destination = ""
-        for line in tail:
-            if line.startswith("[download] Destination:"):
-                destination = line.split(":", 1)[1].strip()
-            elif line.startswith("[Merger] Merging formats into "):
-                destination = line.split("into ", 1)[1].strip().strip('"')
         results.append(
             {
                 "url": url,
@@ -335,8 +333,11 @@ def command_play(args: argparse.Namespace) -> int:
         save_config({"cookie": cookie or ""})
     command = [executable]
     if cookie:
-        command.append(f"--ytdl-raw-options=cookies={cookie}")
-    command.append(args.url)
+        # mpv forwards this to yt-dlp, which needs Netscape format;
+        # convert browser-exported JSON cookies like download/info do.
+        cookie_file = prepare_cookie_file(cookie)
+        command.append(f"--ytdl-raw-options=cookies={cookie_file}")
+    command.extend(["--", args.url])
 
     if args.detach:
         try:
