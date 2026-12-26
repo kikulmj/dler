@@ -2791,6 +2791,22 @@ class DlerTUI:
                 visible_line,
                 "text" if active else "dim",
             )
+            if active:
+                _, cursor_cell = self._view_around_cursor(
+                    text, self.editor_col, line_width
+                )
+                cursor_char = (
+                    text[self.editor_col]
+                    if self.editor_col < len(text)
+                    else " "
+                )
+                self._add(
+                    body_top + index,
+                    number_width + 1 + cursor_cell,
+                    cursor_char,
+                    "text",
+                    reverse=True,
+                )
         self._add(
             height - 2,
             1,
@@ -2804,6 +2820,10 @@ class DlerTUI:
 
     def _position_cursor(self, height: int, width: int) -> None:
         if self.mode == "editor":
+            try:
+                curses.curs_set(1)
+            except curses.error:
+                pass
             self._clamp_editor_cursor()
             body_top = 5
             body_bottom = height - 3
