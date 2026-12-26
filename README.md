@@ -16,6 +16,7 @@ editors.
   (`--cookies-from-browser`); a manual Cookie file remains optional.
 - `!c` / `!cookie` opens a Cookie text editor.
 - `!setup` edits the raw yt-dlp arguments shared by the CLI and TUI.
+- Both editors show a visible block cursor at the edit position (fixed in 0.7.3).
 - The queue is keyboard-driven: `Tab` focuses it, then `p` play, `s` stop,
   `d` delete, `r` retry, `a` pause/resume all,
   `Enter` start pending.
@@ -36,8 +37,8 @@ Debian/Ubuntu, Fedora/RHEL, and openSUSE and installs the runtime dependencies
 automatically. Python source is installed directly, so there is no build step:
 
 ```bash
-tar -xzf dler-0.7.2-source.tar.gz
-cd dler-0.7.2-source
+tar -xzf dler-0.7.3-source.tar.gz
+cd dler-0.7.3-source
 ./install.sh
 dler
 ```
